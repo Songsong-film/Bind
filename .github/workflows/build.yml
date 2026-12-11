@@ -1,0 +1,215 @@
+name: Build installers
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# 같은 브랜치의 이전 실행은 취소
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENFX_REPO: AcademySoftwareFoundation/openfx
+  OPENFX_REF: main          # 재현 가능한 빌드를 원하면 특정 태그/커밋으로 고정
+
+jobs:
+  # ------------------------------------------------------------------ 알고리즘 회귀 테스트 (CPU, 몇 초)
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run algorithm / profiler-core tests
+        run: |
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_test tests/nr_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_quality tests/nr_quality.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          g++ -O2 -std=c++17 -pthread -Isrc -o profiler_test tests/profiler_test.cpp src/profiler/profiler_core.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_folds_test tests/nr_folds_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_test 640 360
+          ./profiler_test
+          ./nr_folds_test
+          ./nr_quality 960 540
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_bench tests/nr_bench.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          NR_BENCH_CHECK=1 ./nr_bench
+
+  # ------------------------------------------------------------------ Windows: CUDA + OpenCL, Inno Setup 설치 프로그램
+  windows:
+    needs: test
+    runs-on: windows-2022
+    env:
+      WIN_CERT_PFX_BASE64: ${{ secrets.WIN_CERT_PFX_BASE64 }}
+      WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OPENFX_REPO }}
+          ref: ${{ env.OPENFX_REF }}
+          path: openfx
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.4.1'
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+      - name: Install OpenCL (vcpkg)
+        shell: pwsh
+        run: '& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install opencl:x64-windows'
+      - name: Configure
+        shell: pwsh
+        run: |
+          # PowerShell은 따옴표 없는 -DX=0.0.1 을 점(.)에서 쪼개므로 모든 -D 인자를 따옴표로 감싼다
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            "-DOFX_INCLUDE_DIR=$env:GITHUB_WORKSPACE/openfx/include" `
+            "-DBIND_VERSION=${{ steps.ver.outputs.version }}" `
+            "-DBIND_REQUIRE_BACKENDS=ON" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Sign plugin (optional)
+        if: env.WIN_CERT_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_BASE64))
+          $st = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          & $st sign /f cert.pfx /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "build\Bind.ofx.bundle\Contents\Win64\Bind.ofx"
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.ver.outputs.version }} installer\windows\Bind.iss
+      - name: Sign installer (optional)
+        if: env.WIN_CERT_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $st = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          Get-ChildItem dist\*.exe | ForEach-Object { & $st sign /f cert.pfx /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bind-windows
+          path: dist/*.exe
+      - name: Stage dev tools (bind_cli + evaluation scripts)
+        shell: pwsh
+        run: |
+          New-Item dist-tools -ItemType Directory -Force | Out-Null
+          Copy-Item build\Release\bind_cli.exe dist-tools\
+          Copy-Item tools\*.py dist-tools\
+          Copy-Item docs\*.md dist-tools\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bind-tools-windows
+          path: dist-tools/*
+
+  # ------------------------------------------------------------------ macOS: Metal (universal), .pkg 설치 프로그램
+  macos:
+    needs: test
+    runs-on: macos-15   # macos-14 이미지는 2026-11-02 종료
+    env:
+      MACOS_APP_CERT_P12_BASE64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
+      MACOS_INSTALLER_CERT_P12_BASE64: ${{ secrets.MACOS_INSTALLER_CERT_P12_BASE64 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_APP_IDENTITY: ${{ secrets.MACOS_APP_IDENTITY }}
+      MACOS_INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OPENFX_REPO }}
+          ref: ${{ env.OPENFX_REF }}
+          path: openfx
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ steps.ver.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Import signing certificates (optional)
+        if: env.MACOS_APP_CERT_P12_BASE64 != ''
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"; KCPW="$(uuidgen)"
+          security create-keychain -p "$KCPW" "$KC"; security set-keychain-settings -lut 21600 "$KC"; security unlock-keychain -p "$KCPW" "$KC"
+          echo "$MACOS_APP_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/app.p12"
+          security import "$RUNNER_TEMP/app.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          if [ -n "$MACOS_INSTALLER_CERT_P12_BASE64" ]; then
+            echo "$MACOS_INSTALLER_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/inst.p12"
+            security import "$RUNNER_TEMP/inst.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC"
+          security list-keychains -d user -s "$KC" login.keychain-db
+      - name: Package (.pkg, signed + notarized when secrets are set)
+        run: bash packaging/macos/build_pkg.sh "${{ steps.ver.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bind-macos
+          path: dist/*.pkg
+
+  # ------------------------------------------------------------------ Linux: CUDA + OpenCL, .deb 설치 프로그램
+  linux:
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OPENFX_REPO }}
+          ref: ${{ env.OPENFX_REF }}
+          path: openfx
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Install OpenCL headers/loader and X11/OpenGL dev packages (profiler window)
+        run: sudo apt-get update && sudo apt-get install -y ocl-icd-opencl-dev opencl-headers xorg-dev libgl1-mesa-dev
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.4.1'
+          method: network
+      - name: Configure
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ steps.ver.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Package (.deb)
+        run: bash packaging/linux/build_deb.sh "${{ steps.ver.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bind-linux
+          path: dist/*.deb
+
+  # ------------------------------------------------------------------ 태그(v*) push 시 GitHub Release에 설치 프로그램 첨부
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

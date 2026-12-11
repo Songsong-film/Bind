@@ -1,0 +1,6 @@
+# nr_kargs.h + nr_kernels.h 를 하나의 C 문자열 배열로 변환한다. (OpenCL/Metal 런타임 컴파일용)
+file(READ "${IN1}" H1 HEX)
+file(READ "${IN2}" H2 HEX)
+set(ALL "${H1}0a${H2}")
+string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," BYTES "${ALL}")
+file(WRITE "${OUT}" "static const char kKernelSrc[] = { ${BYTES} 0 };\n")

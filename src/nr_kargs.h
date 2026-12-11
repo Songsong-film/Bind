@@ -1,0 +1,86 @@
+/* nr_kargs.h - kernel argument block shared by host code and all GPU languages (plain C, ASCII only) */
+#ifndef NR_KARGS_H
+#define NR_KARGS_H
+typedef struct { int i[64]; float f[64]; } KArgs;
+
+/* integer slots */
+#define I_W 0        /* launch grid width / height (set by backend) */
+#define I_H 1
+#define I_EW 2       /* extended tile size */
+#define I_EH 3
+#define I_GX0 4      /* origin used by kernel (global image coords) */
+#define I_GY0 5
+#define I_MODE 6     /* 0: as-is, 1: linear (variance stabilizing transform) */
+#define I_A 7        /* plane-group base offsets (floats) inside arena; group = 3 planes of EW*EH */
+#define I_B 8
+#define I_C 9
+#define I_G 10       /* single plane offsets */
+#define I_M 11
+#define I_NB 12      /* first neighbour slot group */
+#define I_NN 13      /* number of neighbour slots */
+#define I_INFO 14    /* frame info table offset: 4 floats per frame (use, fo0, fo1, fo2) */
+#define I_SEARCH 15
+#define I_STEP 16
+#define I_RAD 17
+#define I_FIRST 18
+#define I_NOOVER 19
+#define I_OX 20
+#define I_OY 21
+#define I_VIEW 22
+#define I_HASB 23
+#define I_STRIDE 24
+#define I_COLS 25
+#define I_ROWS 26
+#define I_STAT 27
+#define I_REPEAT 28
+#define I_SRC_C 32   /* center image: x1,y1,x2,y2,rowBytes (32..36) */
+#define I_SRC_F 37   /* frame image (37..41) */
+#define I_DST 42     /* destination image (42..46) */
+#define I_DS 47      /* 1/4-res luma planes base */
+#define I_DSW 48
+#define I_DSH 49
+#define I_MVC 50     /* coarse motion vectors (2 floats per block) */
+#define I_CBW 51
+#define I_CBH 52
+#define I_MVF 53     /* fine motion vectors, all neighbours: n*BW*BH*2 */
+#define I_BW 54
+#define I_BH 55
+#define I_NBIDX 56
+#define I_MRC 57     /* coarse search radius (1/4-res px) */
+#define I_NCH 58     /* channels processed by k_blur (0 = 3) */
+#define I_S 59       /* structure significance plane */
+#define I_L 60       /* luma plane used for brightness-dependent noise scale */
+#define I_ME 61      /* 1 = use motion vectors in temporal filter */
+#define I_MFR 62     /* fine search radius */
+#define I_GUIDE 63   /* NLM guide plane (blurred luma of the NLM input), 0 = none */
+
+/* float slots */
+#define F_INV 0      /* 1/sigma0^2 per channel (3) */
+#define F_T0 3       /* shrink threshold per channel (3) */
+#define F_AMT 6      /* shrink amount per channel (3) */
+#define F_SH 9       /* sharpen per channel (3) */
+#define F_MIX 12     /* mix per channel (3) */
+#define F_INVTAU 15
+#define F_LF 16
+#define F_AMOUNT 17
+#define F_PEN 18
+#define F_DTHR 19
+#define F_DCONS 20
+#define F_DAMT 21
+#define F_SIGY 22
+#define F_FFLICK 23
+#define F_CURVE 24   /* 8-point brightness-dependent noise scale (24..31) */
+#define F_SU 32      /* noise unit of the level-2 luma gradient */
+#define F_DETAIL 33  /* preserve-detail strength 0..1 */
+#define F_MEBIAS 34  /* motion estimation zero-vector bias */
+#define F_NLMH 35    /* NLM weight sharpness (1/tau) */
+#define F_TD0 36     /* temporal: expected patch distance for pure noise (calibrated from the noise profile) */
+#define F_TSKIP 37   /* temporal: distance above which the motion search runs */
+#define F_TSD 38     /* temporal: std of the pure-noise patch distance */
+#define F_ND0 40     /* NLM: expected patch distance per search ring 1..8 (40..47) */
+#define F_GD0 48     /* NLM guide: expected squared guide difference per ring 1..8 (48..55), normalised like F_ND0 */
+#define F_GH 56      /* NLM guide: weight sharpness */
+
+/* kernel ids (order must match name tables) */
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_COUNT };
+#endif

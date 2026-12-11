@@ -1,0 +1,390 @@
+/* nr_kernels.h - single-source kernels. Compiled as: C++ (CPU reference/fallback), CUDA, OpenCL C, Metal (MSL).
+   Keep this file ASCII-only and within the C subset shared by all four. */
+#ifndef NR_KERNELS_H
+#define NR_KERNELS_H
+
+#if defined(__OPENCL_VERSION__)
+  #define GP __global
+  #define PV
+  #define NR_FN static inline
+  #define NR_KERNEL(name) __kernel void name(__global float* arena, __global const char* sC, __global const char* sF, __global char* dst, KArgs a)
+  #define NR_BEGIN { int x = (int)get_global_id(0); int y = (int)get_global_id(1);
+  #define fabsf(v) fabs(v)
+  #define sqrtf(v) sqrt(v)
+  #define expf(v) exp(v)
+  #define fminf(p, q) fmin(p, q)
+  #define fmaxf(p, q) fmax(p, q)
+  typedef long nr_i64;
+#elif defined(__METAL_VERSION__)
+  #define GP device
+  #define PV thread
+  #define NR_FN inline
+  #define NR_KERNEL(name) kernel void name(device float* arena [[buffer(0)]], device const char* sC [[buffer(1)]], device const char* sF [[buffer(2)]], device char* dst [[buffer(3)]], constant KArgs& a [[buffer(4)]], uint2 gid [[thread_position_in_grid]])
+  #define NR_BEGIN { int x = (int)gid.x; int y = (int)gid.y;
+  #define fabsf(v) fabs(v)
+  #define sqrtf(v) sqrt(v)
+  #define expf(v) exp(v)
+  #define fminf(p, q) fmin(p, q)
+  #define fmaxf(p, q) fmax(p, q)
+  typedef long nr_i64;
+#else
+  #include <math.h>
+  #include <stdlib.h>
+  #include "nr_kargs.h"
+  #define GP
+  #define PV
+  typedef long long nr_i64;
+  #if defined(__CUDACC__)
+    #define NR_FN __device__ __forceinline__
+    #define NR_KERNEL(name) extern "C" __global__ void name(float* arena, const char* sC, const char* sF, char* dst, KArgs a)
+    #define NR_BEGIN { int x = blockIdx.x * blockDim.x + threadIdx.x; int y = blockIdx.y * blockDim.y + threadIdx.y;
+  #else
+    #define NR_FN static inline
+    #define NR_KERNEL(name) static void name(int x, int y, float* arena, const char* sC, const char* sF, char* dst, const KArgs& a)
+    #define NR_BEGIN {
+  #endif
+#endif
+#define NR_END }
+#define NR_IABS(v) ((v) < 0 ? -(v) : (v))
+#define NR_GUARD if (x >= a.i[I_W] || y >= a.i[I_H]) return;
+
+NR_FN int nr_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+NR_FN float nr_vf(float x, int mode) { if (mode == 0) return x; return x >= 0.0f ? sqrtf(x + 0.00390625f) - 0.0625f : x * 8.0f; }
+NR_FN float nr_vi(float y, int mode) { if (mode == 0) return y; return y >= 0.0f ? (y + 0.0625f) * (y + 0.0625f) - 0.00390625f : y * 0.125f; }
+/* orthonormal opponent transform: white noise variance is preserved */
+NR_FN void nr_rgb2ycc(float r, float g, float b, PV float* y, PV float* c1, PV float* c2) {
+  *y = (r + g + b) * 0.57735027f; *c1 = (r - b) * 0.70710678f; *c2 = (r - 2.0f * g + b) * 0.40824829f;
+}
+NR_FN void nr_ycc2rgb(float y, float c1, float c2, PV float* r, PV float* g, PV float* b) {
+  *r = y * 0.57735027f + c1 * 0.70710678f + c2 * 0.40824829f;
+  *g = y * 0.57735027f - c2 * 0.81649658f;
+  *b = y * 0.57735027f - c1 * 0.70710678f + c2 * 0.40824829f;
+}
+NR_FN GP const float* nr_px(GP const char* base, int rb, int x1, int y1, int x2, int y2, int gx, int gy) {
+  gx = nr_clampi(gx, x1, x2 - 1); gy = nr_clampi(gy, y1, y2 - 1);
+  return (GP const float*)(base + (nr_i64)(gy - y1) * (nr_i64)rb) + 4 * (gx - x1);
+}
+NR_FN float nr_at(GP const float* p, int w, int h, int x, int y) { return p[nr_clampi(y, 0, h - 1) * w + nr_clampi(x, 0, w - 1)]; }
+#define SRCC_PX(gx, gy) nr_px(sC, a.i[I_SRC_C + 4], a.i[I_SRC_C], a.i[I_SRC_C + 1], a.i[I_SRC_C + 2], a.i[I_SRC_C + 3], gx, gy)
+#define SRCF_PX(gx, gy) nr_px(sF, a.i[I_SRC_F + 4], a.i[I_SRC_F], a.i[I_SRC_F + 1], a.i[I_SRC_F + 2], a.i[I_SRC_F + 3], gx, gy)
+
+/* brightness dependent noise scale: piecewise linear over luma 0..1 (8 points) */
+#define NR_CURVE_AT(ln) nr_curve2(a.f[F_CURVE], a.f[F_CURVE+1], a.f[F_CURVE+2], a.f[F_CURVE+3], a.f[F_CURVE+4], a.f[F_CURVE+5], a.f[F_CURVE+6], a.f[F_CURVE+7], ln)
+NR_FN float nr_curve2(float c0, float c1, float c2, float c3, float c4, float c5, float c6, float c7, float ln) {
+  float t = ln < 0.0f ? 0.0f : (ln > 1.0f ? 1.0f : ln); t *= 7.0f;
+  int i = (int)t; if (i > 6) i = 6; float fr = t - (float)i;
+  float lo = i == 0 ? c0 : i == 1 ? c1 : i == 2 ? c2 : i == 3 ? c3 : i == 4 ? c4 : i == 5 ? c5 : c6;
+  float hi = i == 0 ? c1 : i == 1 ? c2 : i == 2 ? c3 : i == 3 ? c4 : i == 4 ? c5 : i == 5 ? c6 : c7;
+  return lo * (1.0f - fr) + hi * fr;
+}
+
+/* ---- 1) load one source frame into YCC planes (group I_A) */
+NR_KERNEL(k_load) NR_BEGIN NR_GUARD
+  int ew = a.i[I_EW], px = ew * a.i[I_EH], mode = a.i[I_MODE], i = y * ew + x;
+  GP const float* p = SRCF_PX(a.i[I_GX0] + x, a.i[I_GY0] + y);
+  float yy, c1, c2; nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &yy, &c1, &c2);
+  GP float* A = arena + a.i[I_A]; A[i] = yy; A[px + i] = c1; A[2 * px + i] = c2;
+NR_END
+
+/* ---- 2) frame statistics: one thread per sample row; partial sums of d and d^2 (frame - center) */
+NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
+  int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
+  float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
+  int gy = a.i[I_SRC_C + 1] + y * stride;
+  for (int ci = 0; ci < cols; ++ci) {
+    int gx = a.i[I_SRC_C] + ci * stride;
+    GP const float* p = SRCC_PX(gx, gy); GP const float* q = SRCF_PX(gx, gy);
+    float c[3], v[3];
+    nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
+    nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
+    for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
+  }
+  GP float* o = arena + a.i[I_STAT] + y * 6; for (int k = 0; k < 6; ++k) o[k] = s[k];
+NR_END
+
+/* ---- 3) per-frame decision: x = frame index - 1. info[f*4] = use flag, info[f*4+1..3] = flicker offsets */
+NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
+  int f = x + 1, rows = a.i[I_ROWS];
+  GP const float* st = arena + a.i[I_STAT] + f * rows * 6;
+  float s1[3], s2[3]; for (int k = 0; k < 3; ++k) { s1[k] = 0.0f; s2[k] = 0.0f; }
+  for (int r = 0; r < rows; ++r) for (int k = 0; k < 3; ++k) { s1[k] += st[r * 6 + k]; s2[k] += st[r * 6 + 3 + k]; }
+  float n = (float)rows * (float)a.i[I_COLS], dg = 0.0f;
+  GP float* info = arena + a.i[I_INFO] + f * 4;
+  for (int k = 0; k < 3; ++k) { float m = s1[k] / n; float v = s2[k] / n - m * m; dg += v * a.f[F_INV + k]; info[1 + k] = -a.f[F_FFLICK] * m; }
+  dg /= 3.0f;
+  int use = 1; if (dg < 0.02f) use = 0; if (a.i[I_REPEAT] != 0 && dg < 1.0f) use = 0;
+  info[0] = (float)use;
+NR_END
+
+NR_FN float nr_median(PV float* v, int n) {
+  for (int i = 1; i < n; ++i) { float t = v[i]; int j = i - 1; while (j >= 0 && v[j] > t) { v[j + 1] = v[j]; --j; } v[j + 1] = t; }
+  return (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+/* ---- 4) dust and scratches: temporal outlier removal using neighbours at offset 0 */
+NR_KERNEL(k_dust) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], px = w * a.i[I_EH], i = y * w + x, nN = a.i[I_NN];
+  GP const float* cen = arena + a.i[I_A]; GP const float* nb = arena + a.i[I_NB]; GP const float* info = arena + a.i[I_INFO];
+  GP float* out = arena + a.i[I_C];
+  float c[3]; c[0] = cen[i]; c[1] = cen[px + i]; c[2] = cen[2 * px + i];
+  float med[3]; med[0] = c[0]; med[1] = c[1]; med[2] = c[2];
+  float v[12]; int n = 0, hit = 0;
+  for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) ++n;
+  if (n >= 3) {
+    float sigY = a.f[F_SIGY];
+    int m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = nb[k * 3 * px + i] + info[(k + 1) * 4 + 1]; }
+    float md = nr_median(v, n);
+    m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = fabsf(nb[k * 3 * px + i] + info[(k + 1) * 4 + 1] - md); }
+    float mad = nr_median(v, n);
+    if (fabsf(c[0] - md) > a.f[F_DTHR] * sigY && mad < a.f[F_DCONS] * sigY) {
+      hit = 1;
+      for (int ch = 0; ch < 3; ++ch) {
+        m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = nb[(k * 3 + ch) * px + i] + info[(k + 1) * 4 + 1 + ch]; }
+        med[ch] = nr_median(v, n);
+      }
+    }
+  }
+  for (int ch = 0; ch < 3; ++ch) out[ch * px + i] = hit ? c[ch] + a.f[F_DAMT] * (med[ch] - c[ch]) : c[ch];
+NR_END
+
+/* ---- 4b) 1/4-resolution luma (4x4 box). A = frame group (Y plane used), B = output plane */
+NR_KERNEL(k_ds) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH]; GP const float* Y = arena + a.i[I_A];
+  float s = 0.0f;
+  for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) s += nr_at(Y, w, h, x * 4 + i, y * 4 + j);
+  arena[a.i[I_B] + y * a.i[I_DSW] + x] = s * (1.0f / 16.0f);
+NR_END
+
+/* ---- 4c) coarse motion search: thread per 8x8 block of the 1/4-res plane. A = centre ds, B = neighbour ds, C = out (dx,dy) */
+NR_KERNEL(k_mec) NR_BEGIN NR_GUARD
+  int dw = a.i[I_DSW], dh = a.i[I_DSH], R = a.i[I_MRC];
+  GP const float* cp = arena + a.i[I_A]; GP const float* np = arena + a.i[I_B];
+  int x0 = x * 8, y0 = y * 8; float best = 1e30f; int bx = 0, by = 0;
+  for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
+    float sad = 0.0f;
+    for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i)
+      sad += fabsf(nr_at(cp, dw, dh, x0 + i, y0 + j) - nr_at(np, dw, dh, x0 + i + dx, y0 + j + dy));
+    sad = sad * (1.0f / 64.0f) + a.f[F_MEBIAS] * (float)(NR_IABS(dx) + NR_IABS(dy));
+    if (sad < best) { best = sad; bx = dx; by = dy; }
+  }
+  GP float* o = arena + a.i[I_C] + (y * a.i[I_CBW] + x) * 2; o[0] = (float)bx; o[1] = (float)by;
+NR_END
+
+/* ---- 4d) fine motion search: thread per 16x16 block, +-I_MFR around the coarse vector (x4). A = centre group, B = neighbour group, C = coarse mv, MVF = out */
+NR_KERNEL(k_mef) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], R = a.i[I_MFR];
+  GP const float* cp = arena + a.i[I_A]; GP const float* np = arena + a.i[I_B];
+  int cx = nr_clampi((x * 16 + 8) >> 5, 0, a.i[I_CBW] - 1), cy = nr_clampi((y * 16 + 8) >> 5, 0, a.i[I_CBH] - 1);
+  GP const float* cm = arena + a.i[I_C] + (cy * a.i[I_CBW] + cx) * 2;
+  int mx = (int)(cm[0] * 4.0f), my = (int)(cm[1] * 4.0f);
+  int x0 = x * 16, y0 = y * 16; float best = 1e30f; int bx = 0, by = 0;
+  for (int c = 0; c < 2; ++c) {                      /* c==0: around coarse vector, c==1: zero vector only */
+    int ox0 = c == 0 ? mx : 0, oy0 = c == 0 ? my : 0, rr = c == 0 ? R : 0;
+    for (int dy = -rr; dy <= rr; ++dy) for (int dx = -rr; dx <= rr; ++dx) {
+      int ox = ox0 + dx, oy = oy0 + dy; float sad = 0.0f;
+      for (int j = 0; j < 16; ++j) for (int i = 0; i < 16; ++i)
+        sad += fabsf(nr_at(cp, w, h, x0 + i, y0 + j) - nr_at(np, w, h, x0 + i + ox, y0 + j + oy));
+      sad = sad * (1.0f / 256.0f) + a.f[F_MEBIAS] * 0.25f * (float)(NR_IABS(ox) + NR_IABS(oy));
+      if (sad < best) { best = sad; bx = ox; by = oy; }
+    }
+  }
+  GP float* o = arena + a.i[I_MVF] + (y * a.i[I_BW] + x) * 2; o[0] = (float)bx; o[1] = (float)by;
+NR_END
+
+/* ---- 5) temporal filter: motion tolerant patch-matching weighted average */
+NR_FN float nr_distFull(GP const float* cen, GP const float* nb, int px, int w, int h, int x, int y, int ox, int oy,
+                        float fo0, float fo1, float fo2, float inv0, float inv1, float inv2, float lf, PV float* e4) {
+  float d[9][3]; float m[3]; m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; int i = 0;
+  for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k, ++i) {
+    d[i][0] = nr_at(nb, w, h, x + k + ox, y + j + oy) + fo0 - nr_at(cen, w, h, x + k, y + j);
+    d[i][1] = nr_at(nb + px, w, h, x + k + ox, y + j + oy) + fo1 - nr_at(cen + px, w, h, x + k, y + j);
+    d[i][2] = nr_at(nb + 2 * px, w, h, x + k + ox, y + j + oy) + fo2 - nr_at(cen + 2 * px, w, h, x + k, y + j);
+    m[0] += d[i][0]; m[1] += d[i][1]; m[2] += d[i][2];
+  }
+  float D = 0.0f;
+  for (int c = 0; c < 3; ++c) {
+    m[c] *= (1.0f / 9.0f); float s = 0.0f;
+    for (int q = 0; q < 9; ++q) { float e = d[q][c] - lf * m[c]; s += e * e; }
+    float wc = c == 0 ? 0.5f : 0.25f; float iv = c == 0 ? inv0 : (c == 1 ? inv1 : inv2);
+    D += wc * s * (1.0f / 9.0f) * iv;
+    e4[c] = d[4][c] - lf * m[c];
+  }
+  return D;
+}
+NR_FN float nr_distY(GP const float* cen, GP const float* nb, int w, int h, int x, int y, int ox, int oy, float fo0, float inv0, float lf) {
+  float d[9]; float m = 0.0f; int i = 0;
+  for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k, ++i) {
+    d[i] = nr_at(nb, w, h, x + k + ox, y + j + oy) + fo0 - nr_at(cen, w, h, x + k, y + j); m += d[i];
+  }
+  m *= (1.0f / 9.0f); float s = 0.0f;
+  for (int q = 0; q < 9; ++q) { float e = d[q] - lf * m; s += e * e; }
+  return s * (1.0f / 9.0f) * inv0;
+}
+NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, nN = a.i[I_NN], S = a.i[I_SEARCH];
+  GP const float* cen = arena + a.i[I_A]; GP const float* nb = arena + a.i[I_NB]; GP const float* info = arena + a.i[I_INFO];
+  float c0 = cen[i], c1 = cen[px + i], c2 = cen[2 * px + i];
+  /* brightness dependent noise: scale sigma by curve(luma) */
+  float sc = NR_CURVE_AT(c0 * 0.57735027f); float is2 = 1.0f / (sc * sc);
+  float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * is2, inv2 = a.f[F_INV + 2] * is2;
+  float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
+  float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
+  int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME];
+  int bx0 = x >> 4, by0 = y >> 4;
+  int bxa = nr_clampi(bx0 + (((x & 15) < 8) ? -1 : 1), 0, bw - 1), bya = nr_clampi(by0 + (((y & 15) < 8) ? -1 : 1), 0, bh - 1);
+  bx0 = nr_clampi(bx0, 0, bw - 1); by0 = nr_clampi(by0, 0, bh - 1);
+  for (int n = 0; n < nN; ++n) {
+    if (info[(n + 1) * 4] < 0.5f) continue;
+    ++used;
+    GP const float* nbn = nb + n * 3 * px;
+    float fo0 = info[(n + 1) * 4 + 1], fo1 = info[(n + 1) * 4 + 2], fo2 = info[(n + 1) * 4 + 3];
+    float e[3]; int cx = 0, cy = 0;
+    float D = nr_distFull(cen, nbn, px, w, h, x, y, 0, 0, fo0, fo1, fo2, inv0, inv1, inv2, lf, e);
+    if (D > a.f[F_TSKIP]) {                              /* static areas skip the search (threshold calibrated to the noise) */
+      if (useME) {                                       /* motion vector candidates: own block + nearest neighbours */
+        GP const float* mv = arena + a.i[I_MVF] + n * bw * bh * 2;
+        float bestY = nr_distY(cen, nbn, w, h, x, y, 0, 0, fo0, inv0, lf) + 0.86f * a.f[F_TSD];   /* zero vector competes with a small bias */
+        for (int q = 0; q < 4; ++q) {
+          int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0;
+          int mx = (int)mv[(byy * bw + bxx) * 2], my = (int)mv[(byy * bw + bxx) * 2 + 1];
+          float dy2 = nr_distY(cen, nbn, w, h, x, y, mx, my, fo0, inv0, lf);
+          if (dy2 < bestY) { bestY = dy2; cx = mx; cy = my; }
+        }
+      }
+      float bestY = 1e30f; int bx = cx, by = cy;
+      if (S > 0) for (int oy = -S; oy <= S; ++oy) for (int ox = -S; ox <= S; ++ox) {
+        float dy = nr_distY(cen, nbn, w, h, x, y, cx + ox, cy + oy, fo0, inv0, lf) + pen * (float)(ox * ox + oy * oy);
+        if (dy < bestY) { bestY = dy; bx = cx + ox; by = cy + oy; }
+      }
+      if (bx != 0 || by != 0) {
+        float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, inv0, inv1, inv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+        if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
+      }
+    }
+    float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau);
+    acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
+    ws += wt; w2 += wt * wt;
+  }
+  float g = sqrtf(w2) / ws;
+  GP float* out = arena + a.i[I_C];
+  out[i] = c0 + amount * (acc0 / ws - c0); out[px + i] = c1 + amount * (acc1 / ws - c1); out[2 * px + i] = c2 + amount * (acc2 / ws - c2);
+  arena[a.i[I_G] + i] = 1.0f - amount * (1.0f - g);
+  arena[a.i[I_M] + i] = used > 0 ? (ws - 1.0f) / (float)used : 0.0f;
+NR_END
+
+/* ---- 6) a-trous B3 spline blur, separable, step = 2^(level-1). in: I_A, out: I_B. I_RAD = 1 horizontal, 0 vertical */
+NR_KERNEL(k_blur) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, st = a.i[I_STEP], dx = a.i[I_RAD] ? st : 0, dy = a.i[I_RAD] ? 0 : st;
+  int nch = a.i[I_NCH] > 0 ? a.i[I_NCH] : 3;
+  for (int c = 0; c < nch; ++c) {
+    GP const float* p = arena + a.i[I_A] + c * px;
+    float v = 6.0f * nr_at(p, w, h, x, y) + 4.0f * (nr_at(p, w, h, x - dx, y - dy) + nr_at(p, w, h, x + dx, y + dy))
+            + nr_at(p, w, h, x - 2 * dx, y - 2 * dy) + nr_at(p, w, h, x + 2 * dx, y + 2 * dy);
+    arena[a.i[I_B] + c * px + y * w + x] = v * (1.0f / 16.0f);
+  }
+NR_END
+NR_KERNEL(k_sub) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], px = w * a.i[I_EH], i = y * w + x;
+  for (int c = 0; c < 3; ++c) arena[a.i[I_C] + c * px + i] = arena[a.i[I_A] + c * px + i] - arena[a.i[I_B] + c * px + i];
+NR_END
+
+/* ---- 6b) local SNR detail gate (0..1): 7x7 variance of the temporally filtered luma (A) against the expected noise variance.
+        ~0 in noise-only areas, ~1 where real texture/edges clearly exceed the noise. Output: plane I_S */
+NR_KERNEL(k_struct) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], i = y * w + x;
+  GP const float* L = arena + a.i[I_A];
+  float s = 0.0f, s2 = 0.0f;
+  for (int j = -3; j <= 3; ++j) for (int k = -3; k <= 3; ++k) { float v = nr_at(L, w, h, x + k, y + j); s += v; s2 += v * v; }
+  float m = s * (1.0f / 49.0f), var = s2 * (1.0f / 49.0f) - m * m;
+  float sg = a.f[F_SIGY] * NR_CURVE_AT(m * 0.57735027f) * arena[a.i[I_G] + i];
+  float nv = sg * sg * (48.0f / 49.0f);
+  float snr2 = nv > 1e-14f ? var / nv - 1.0f : 0.0f;
+  float r = (snr2 - 1.0f) * (1.0f / 3.0f);
+  arena[a.i[I_S] + i] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+NR_END
+
+/* ---- 7) local-variance Wiener shrink + noise-aware sharpening. detail: I_A, accumulate into I_B, temporal gain: I_G,
+        brightness plane: I_L (blurred luma), structure: I_S */
+NR_KERNEL(k_shrink) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, rad = a.i[I_RAD];
+  float g = arena[a.i[I_G] + i];
+  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f);
+  float gate = a.f[F_DETAIL] * arena[a.i[I_S] + i];
+  for (int c = 0; c < 3; ++c) {
+    GP const float* D = arena + a.i[I_A] + c * px;
+    float E = 0.0f; int n = 0;
+    int stp = a.i[I_STEP] > 0 ? a.i[I_STEP] : 1;     /* dilated window: neighbours are spaced like the a-trous level */
+    for (int j = -rad; j <= rad; ++j) for (int k = -rad; k <= rad; ++k) { float v = nr_at(D, w, h, x + k * stp, y + j * stp); E += v * v; ++n; }
+    E /= (float)n;
+    float T = a.f[F_T0 + c] * g * sc, T2 = T * T;
+    float gw = E > 1e-20f ? fmaxf(0.0f, E - T2) / E : 0.0f;
+    gw = gw + (1.0f - gw) * gate;                    /* protect structured areas */
+    float v0 = D[i], amt = a.f[F_AMT + c], sh = a.f[F_SH + c];
+    float v1 = v0 * (gw + (1.0f - amt) * (1.0f - gw));
+    if (sh > 0.0f) {
+      float boost = v1 * sh * 0.6f * gw;
+      if (a.i[I_NOOVER]) boost = fminf(fmaxf(boost, -2.5f * T), 2.5f * T);
+      v1 += boost;
+    }
+    arena[a.i[I_B] + c * px + i] = (a.i[I_FIRST] ? 0.0f : arena[a.i[I_B] + c * px + i]) + v1;
+  }
+NR_END
+
+/* ---- 6c) spatial non-local means guided by luma. 5x5 patches, search radius I_RAD. A = input group, B = output group, G = temporal gain.
+        weights come from luma patch distance normalised by the expected residual noise; all 3 channels use the same weights. */
+NR_KERNEL(k_nlm) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, R = a.i[I_RAD];
+  GP const float* T = arena + a.i[I_A];
+  float g = arena[a.i[I_G] + i];
+  float sc = NR_CURVE_AT(T[i] * 0.57735027f);
+  float sig = a.f[F_SIGY] * g * sc; float inv = 1.0f / fmaxf(sig * sig, 1e-12f);
+  float gate = a.f[F_DETAIL] * arena[a.i[I_S] + i];          /* 0 in noise-only areas, up to 1 on clear detail */
+  float hh = a.f[F_NLMH] * (1.0f + 2.0f * gate);              /* textured: stricter patch matching */
+  float cp[25];
+  for (int j = 0; j < 5; ++j) for (int q = 0; q < 5; ++q) cp[j * 5 + q] = nr_at(T, w, h, x + q - 2, y + j - 2);
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, ws = 0.0f, wmax = 0.0f;
+  for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
+    if (dx == 0 && dy == 0) continue;
+    float s = 0.0f;
+    for (int j = 0; j < 5; ++j) for (int q = 0; q < 5; ++q) { float d = cp[j * 5 + q] - nr_at(T, w, h, x + dx + q - 2, y + dy + j - 2); s += d * d; }
+    float D = s * (1.0f / 25.0f) * inv;                    /* pure-noise expectation per search ring is calibrated (2 for white noise) */
+    int ring = NR_IABS(dx) > NR_IABS(dy) ? NR_IABS(dx) : NR_IABS(dy); if (ring > 8) ring = 8;
+    int xx = nr_clampi(x + dx, 0, w - 1), yy = nr_clampi(y + dy, 0, h - 1), j2 = yy * w + xx;
+    float wt = expf(-fmaxf(0.0f, D - a.f[F_ND0 + ring - 1]) * hh);
+    if (a.i[I_GUIDE] > 0) {                                 /* guide: blurred luma difference, beyond what pure noise explains */
+      float dg = arena[a.i[I_GUIDE] + i] - arena[a.i[I_GUIDE] + j2]; float Dg = dg * dg * inv;
+      wt *= expf(-fmaxf(0.0f, Dg - 2.0f * a.f[F_GD0 + ring - 1]) * a.f[F_GH]);
+    }
+    acc0 += wt * T[j2]; acc1 += wt * T[px + j2]; acc2 += wt * T[2 * px + j2];
+    ws += wt; wmax = fmaxf(wmax, wt);
+  }
+  float c0 = T[i], c1 = T[px + i], c2 = T[2 * px + i];
+  acc0 += wmax * c0; acc1 += wmax * c1; acc2 += wmax * c2; ws += wmax;
+  if (ws < 1e-12f) { acc0 = c0; acc1 = c1; acc2 = c2; ws = 1.0f; }
+  GP float* O = arena + a.i[I_B];
+  float ka = 1.0f - gate;                                      /* textured: apply less of the NLM result */
+  O[i] = c0 + ka * a.f[F_AMT] * (acc0 / ws - c0); O[px + i] = c1 + ka * a.f[F_AMT + 1] * (acc1 / ws - c1); O[2 * px + i] = c2 + ka * a.f[F_AMT + 2] * (acc2 / ws - c2);
+NR_END
+
+/* ---- 8) output: raw I_A, filtered I_B (+ residual I_C when I_HASB), mask I_M. grid = core region */
+NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
+  int ew = a.i[I_EW], px = ew * a.i[I_EH], i = (y + a.i[I_OY]) * ew + (x + a.i[I_OX]);
+  int gx = a.i[I_GX0] + x, gy = a.i[I_GY0] + y, mode = a.i[I_MODE], view = a.i[I_VIEW];
+  GP const float* sp = SRCC_PX(gx, gy);
+  float f[3];
+  for (int c = 0; c < 3; ++c) {
+    float raw = arena[a.i[I_A] + c * px + i];
+    float filt = arena[a.i[I_B] + c * px + i] + (a.i[I_HASB] ? arena[a.i[I_C] + c * px + i] : 0.0f);
+    f[c] = raw + (filt - raw) * a.f[F_MIX + c];
+  }
+  float r, g, b; nr_ycc2rgb(f[0], f[1], f[2], &r, &g, &b);
+  float o[3]; o[0] = nr_vi(r, mode); o[1] = nr_vi(g, mode); o[2] = nr_vi(b, mode);
+  if (view == 1) { o[0] = sp[0]; o[1] = sp[1]; o[2] = sp[2]; }
+  else if (view == 2) { for (int c = 0; c < 3; ++c) o[c] = 0.5f + 8.0f * (sp[c] - o[c]); }
+  else if (view == 3) {
+    float m = fminf(fmaxf(arena[a.i[I_M] + i], 0.0f), 1.0f) * 0.6f;
+    o[0] = sp[0] + (0.1f - sp[0]) * m; o[1] = sp[1] + (0.3f - sp[1]) * m; o[2] = sp[2] + (1.0f - sp[2]) * m;
+  }
+  GP float* dp = (GP float*)(dst + (nr_i64)(gy - a.i[I_DST + 1]) * (nr_i64)a.i[I_DST + 4]) + 4 * (gx - a.i[I_DST]);
+  dp[0] = o[0]; dp[1] = o[1]; dp[2] = o[2]; dp[3] = sp[3];
+NR_END
+#endif
