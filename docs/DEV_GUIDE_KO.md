@@ -11,7 +11,7 @@ Resolve를 거치지 않는 독립 도구(`bind_cli`)로 빠르게 반복하고,
 ```
 
 ## 0. 준비물 받기
-1. 저장소에 push → Actions 실행이 끝나면 **Artifacts → `Bind-tools-windows`** 를 받는다. 안에 `bind_cli.exe`, `evaluate.py`, `convert.py`, `make_synthetic_dataset.py`, 이 문서가 있다.
+1. `bind_cli` 는 Actions 결과물로 올리지 않는다(CI 는 컴파일 확인만). 직접 빌드: `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release --target bind_cli` → `build/Release/bind_cli.exe`(Windows) 또는 `build/bind_cli`(macOS/Linux). 평가 스크립트는 저장소의 `tools/*.py`.
 2. Python 3.9+ 와 `pip install numpy opencv-python` (EXR까지 쓰려면 opencv-python, 아니면 pillow/imageio도 가능)
 3. 설치 프로그램(`Bind-Setup-*.exe`)으로 플러그인을 설치 (Resolve 통합 확인용)
 
@@ -33,6 +33,7 @@ bind_cli.exe --frames f0.rimg,f1.rimg,f2.rimg,f3.rimg,f4.rimg --center-index 2 -
 - `COMPARE cuda vs cpu: max_abs_diff=0.0000xx ... OK` → GPU 결과가 CPU와 같다. `MISMATCH`면 **GPU 커널 버그**이니 이 출력 전체를 보내달라.
 - `TIME ... avg_ms=... mpix_per_s=...` → 프레임당 시간. 4K(8.3 Mpix)·8K(33 Mpix) 파일로 각각 재서 비교한다.
 - OpenCL: `--backend opencl` (여러 GPU면 환경변수 `BIND_CL_INDEX=1` 로 장치 선택).
+- Metal (macOS): `--backend metal` (여러 GPU면 `BIND_MTL_INDEX=1`). 예: `./bind_cli ... --backend metal --compare cpu --iters 5`
 - 오류가 나면 메시지(예: `OpenCL build failed: ...` 컴파일러 로그)를 그대로 전달.
 
 ## 2. 정답 있는 데이터 촬영 (카메라별, 화질 개선의 핵심)

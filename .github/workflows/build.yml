@@ -97,17 +97,6 @@ jobs:
         with:
           name: Bind-windows
           path: dist/*.exe
-      - name: Stage dev tools (bind_cli + evaluation scripts)
-        shell: pwsh
-        run: |
-          New-Item dist-tools -ItemType Directory -Force | Out-Null
-          Copy-Item build\Release\bind_cli.exe dist-tools\
-          Copy-Item tools\*.py dist-tools\
-          Copy-Item docs\*.md dist-tools\
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Bind-tools-windows
-          path: dist-tools/*
 
   # ------------------------------------------------------------------ macOS: Metal (universal), .pkg 설치 프로그램
   macos:

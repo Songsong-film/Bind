@@ -15,6 +15,9 @@ bool cli_render_cuda(const RenderJob& J, std::string& err, int iters, std::vecto
 #ifdef NR_HAVE_OPENCL
 bool cli_render_opencl(const RenderJob& J, std::string& err, int iters, std::vector<double>& ms);
 #endif
+#ifdef NR_HAVE_METAL
+bool cli_render_metal(const RenderJob& J, std::string& err, int iters, std::vector<double>& ms);
+#endif
 
 static std::vector<std::string> split(const std::string& s, char c) { std::vector<std::string> v; std::string cur; for (char ch : s) { if (ch == c) { v.push_back(cur); cur.clear(); } else cur += ch; } if (!cur.empty()) v.push_back(cur); return v; }
 static bool write_topdown(const std::string& path, const std::vector<float>& rgba, int w, int h) {
@@ -34,6 +37,9 @@ static bool run_backend(const std::string& name, const RenderJob& J, std::string
 #ifdef NR_HAVE_OPENCL
   if (name == "opencl") return cli_render_opencl(J, err, iters, ms);
 #endif
+#ifdef NR_HAVE_METAL
+  if (name == "metal") return cli_render_metal(J, err, iters, ms);
+#endif
   err = "backend '" + name + "' is not available in this build"; return false;
 }
 
@@ -46,7 +52,7 @@ int main(int argc, char** argv) {
     else if (a == "--profile") profile = next(); else if (a == "--save-profile") saveProfile = next();
     else if (a == "--roi") { std::vector<std::string> p = split(next(), ','); if (p.size() == 4) { roi[0] = std::atoi(p[0].c_str()); roi[1] = std::atoi(p[1].c_str()); roi[2] = roi[0] + std::atoi(p[2].c_str()); roi[3] = roi[1] + std::atoi(p[3].c_str()); hasRoi = true; } }
     else { size_t e = a.find('='); if (e != std::string::npos) kv[a.substr(0, e)] = a.substr(e + 1); } }
-  if (framePaths.empty() || out.empty()) { std::fprintf(stderr, "usage: bind_cli --frames a.rimg,b.rimg,... --center-index N --out out.rimg [--backend cpu|cuda|opencl] [--iters N] [--compare cpu] [--profile auto|none|FILE] [key=value ...]\n"); return 2; }
+  if (framePaths.empty() || out.empty()) { std::fprintf(stderr, "usage: bind_cli --frames a.rimg,b.rimg,... --center-index N --out out.rimg [--backend cpu|cuda|opencl|metal] [--iters N] [--compare cpu] [--profile auto|none|FILE] [key=value ...]\n"); return 2; }
   if (ci < 0) ci = (int)framePaths.size() / 2;
   if (framePaths.size() > (size_t)kMaxFrames || ci >= (int)framePaths.size()) { std::fprintf(stderr, "bad frame list\n"); return 2; }
   std::vector<std::vector<float>> imgs(framePaths.size()); int W = 0, H = 0; std::string err;
