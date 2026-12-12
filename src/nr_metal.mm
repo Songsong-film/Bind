@@ -10,7 +10,7 @@
 #include "nr_kernels_src.inc"   // static const char kKernelSrc[]
 namespace nr {
 namespace {
-const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish" };
+const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish", "k_wien2" };
 constexpr size_t kMaxCached = 4;
 struct DevCache { id<MTLComputePipelineState> pso[K_COUNT]; };
 struct DevPool { std::multimap<size_t, void*> freeB; };

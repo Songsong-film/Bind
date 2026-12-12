@@ -104,7 +104,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
 
   const int rw = J.rx2 - J.rx1, rh = J.ry2 - J.ry1;
   if (rw <= 0 || rh <= 0) return true;
-  const int planes = 3 * nU + 19, Hh = halo_for(P);
+  const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
+  const int planes = 3 * nU + 19 + (w2 ? 3 : 0), Hh = halo_for(P);
   const bool useME = P.motionRange > 0 && nNb > 0;
 
   // 프레임 통계 영역 (이미지 단위, 타일과 무관)
@@ -149,7 +150,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     // arena 배치 (float 오프셋)
     const int oFr = 0, oCL = 3 * nU * px, oT = oCL + 3 * px, oG = oT + 3 * px, oM = oG + px, oN = oM + px, oD = oN + 3 * px, oO = oD + 3 * px, oS = oO + 3 * px;
     const int dsw = (ew + 3) / 4, dsh = (eh + 3) / 4, dsPx = dsw * dsh, cbw = (dsw + 7) / 8, cbh = (dsh + 7) / 8, bw = (ew + 15) / 16, bh = (eh + 15) / 16;
-    const int oDS = oS + px, oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oEnd = oMVF + nNb * bw * bh * 2;
+    const int oDB = oS + px;                                   // w2 전용: 레벨별 오라클 계수
+    const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oEnd = oMVF + nNb * bw * bh * 2;
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q]; a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
@@ -186,7 +188,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       // 가중치 = exp(-max(0, D - D0) / tau). 흰 노이즈에서 D0 = 2, tau = 0.5 (이전 값)와 같고, 상관된 노이즈는 분포 폭에 맞춰 넓어진다.
       const float tau = 0.5f * (K.tSD / tsdW) * std::max(0.1f, P.tLevel);
-      a.f[F_INVTAU] = 1.f / tau; a.f[F_TD0] = K.tD0; a.f[F_TSD] = K.tSD; a.f[F_TSKIP] = K.tD0 + 1.38f * K.tSD;
+      a.f[F_INVTAU] = 1.f / tau; a.f[F_TD0] = K.tD0 + P.tOfs * K.tSD; a.f[F_TSD] = K.tSD; a.f[F_TSKIP] = K.tD0 + 1.38f * K.tSD;
       a.f[F_LF] = P.localFlicker; a.f[F_AMOUNT] = P.tAmount; a.f[F_PEN] = 0.3f * (K.tSD / tsdW);
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
@@ -223,7 +225,13 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
           h.f[F_AMT + c] = P.spatial ? std::min(1.f, P.sAmtC[c] * (c == 0 ? P.sAmtB[j - 1] : P.sAmtBC[j - 1]) * ((P.nlm > 0 && j <= P.nlmSkipBands) ? 0.f : 1.f)) : 0.f;
           h.f[F_SH + c] = (P.sharpen && j <= 3) ? P.shB[j - 1] * P.shC[c] : 0.f;
         }
-        be.launch(K_SHRINK, ew, eh, h, arena, arena, arena, arena);
+        if (w2) {   // 2단계(오라클 위너): 1단계 수축 결과를 오라클 계수로 oDB 에 쓰고, 같은 레벨의 원래 계수에 위너 이득을 다시 계산
+          KArgs o = h; o.i[I_B] = oDB; o.i[I_FIRST] = 1; for (int c = 0; c < 3; ++c) o.f[F_SH + c] = 0.f;
+          be.launch(K_SHRINK, ew, eh, o, arena, arena, arena, arena);
+          KArgs w = h; w.i[I_C] = oDB; w.i[I_RAD] = 1; w.i[I_HASB] = (P.nlm > 0 && j <= P.nlmSkipBands) ? 1 : 0; w.f[F_W2K] = P.w2k; w.f[F_W2GATE] = P.w2gate;
+          for (int c = 0; c < 3; ++c) w.f[F_AMT + c] = std::min(1.f, P.sAmtC[c] * (c == 0 ? P.sAmtB[j - 1] : P.sAmtBC[j - 1]));
+          be.launch(K_WIEN2, ew, eh, w, arena, arena, arena, arena);
+        } else be.launch(K_SHRINK, ew, eh, h, arena, arena, arena, arena);
         std::swap(curOff, nxtOff);                              // 다음 레벨 입력 = 이번 레벨의 저주파
       }
       resOff = curOff;

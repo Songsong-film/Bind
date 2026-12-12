@@ -80,7 +80,9 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define F_ND0 40     /* NLM: expected patch distance per search ring 1..8 (40..47) */
 #define F_GD0 48     /* NLM guide: expected squared guide difference per ring 1..8 (48..55), normalised like F_ND0 */
 #define F_GH 56      /* NLM guide: weight sharpness */
+#define F_W2GATE 57  /* 2nd pass: structure-gate protection 0..1 */
+#define F_W2K 58     /* 2nd pass: noise-power multiplier in the oracle Wiener gain */
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_COUNT };
 #endif

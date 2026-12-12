@@ -32,7 +32,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   { float nl = (float)(1.0 + kv_d(kv, "noiseLevel", 0) / 100.0); nl = std::max(0.2f, nl); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) P.sigma[c][b] *= nl; }   // 노이즈 레벨 미세 조정 (과대 추정 시 낮춰서 디테일 보존)
   P.radius = (int)kv_d(kv, "temporal", 2); P.radius = std::max(0, std::min(kMaxR, P.radius));
   static const int mr[4] = { 0, 8, 16, 32 }; int m = (int)kv_d(kv, "motion", 2); P.motionRange = mr[std::max(0, std::min(3, m))];
-  P.searchR = quality >= 2 ? 2 : 1; P.tLevel = (float)(kv_d(kv, "tLevel", 250) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
+  P.searchR = quality >= 2 ? 2 : 1; P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;
@@ -42,6 +42,8 @@ inline void params_from_settings(const KV& kv, Params& P) {
   const float coarseC = (float)(kv_d(kv, "coarseC", 100) / 100.0);
   for (int b = 0; b < kBands; ++b) { P.sLevelB[b] = 1.f; P.sAmtB[b] = b < 3 ? 1.f : (b == 3 ? coarse : coarse * 0.3f); P.sAmtBC[b] = b < 3 ? 1.f : coarseC; }
   P.detail = detail;
+  P.tOfs = (float)kv_d(kv, "tOfs", 1);
+  P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);
   if (quality >= 1) { P.nlm = quality >= 2 ? 5 : 3; P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);
   P.sharpen = sh > 0.f ? 1 : 0; P.noOver = 1; P.shB[0] = sh; P.shB[1] = sh; P.shB[2] = sh * 0.5f; P.shC[0] = 1.f; P.shC[1] = 0.f; P.shC[2] = 0.f;
@@ -62,7 +64,7 @@ struct AutoTune { double lumaNR, chromaNR, detail; int temporal; };
 inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours) {
   double s2 = 0; for (int b = 0; b < kBands; ++b) s2 += (double)sg[0][b] * sg[0][b];
   double s = std::sqrt(s2), t = std::log2(std::max(1e-6, s) / 0.003) / 3.0; t = std::min(1.0, std::max(-0.4, t));
-  AutoTune r; r.lumaNR = std::max(10.0, std::min(70.0, 25.0 + 45.0 * t)); r.chromaNR = std::min(100.0, std::max(40.0, 60.0 + 40.0 * t));
+  AutoTune r; r.lumaNR = std::max(45.0, std::min(100.0, 60.0 + 40.0 * t)); r.chromaNR = std::min(100.0, std::max(60.0, 70.0 + 30.0 * t));
   r.detail = 55.0 - 15.0 * std::min(1.0, std::max(0.0, t)); r.temporal = hasNeighbours ? std::max(1, std::min(kMaxR, (int)std::lround(1.0 + 3.0 * std::max(0.0, t)))) : 0;
   return r;
 }

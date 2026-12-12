@@ -11,7 +11,7 @@
 namespace nr {
 namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
-const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish };
+const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2 };
 
 struct HostPool {   // 큰 버퍼 재사용 (캐시는 최대 kMaxCached 개, 넘치면 바로 해제)
   static constexpr size_t kMaxCached = 4;

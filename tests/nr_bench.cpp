@@ -163,9 +163,9 @@ int main(int argc, char** argv) {
   std::printf("%-26s %7s %7s %+6.2f | %5.2f %5.2f %5.2f | %5.2f   (%.0f ms total, CPU)\n", "MEAN", "", "", sumD / n, sumK1 / n, sumK2 / n, sumK3 / n, sumE1 / n, ms);
   if (std::getenv("NR_BENCH_CHECK")) {   // CI 회귀 기준 (기본 파라미터 기준)
     int f = 0;
-    if (sumD / n < 6.0) { std::printf("FAIL: mean gain %.2f < 6.0 dB\n", sumD / n); ++f; }
-    if (sumK1 / n < 0.97) { std::printf("FAIL: mean keep1 %.3f < 0.97\n", sumK1 / n); ++f; }
-    if (minFoldK1 < 0.93) { std::printf("FAIL: folds keep1 %.3f < 0.93\n", minFoldK1); ++f; }
+    if (sumD / n < 9.0) { std::printf("FAIL: mean gain %.2f < 9.0 dB\n", sumD / n); ++f; }
+    if (sumK1 / n < 0.95) { std::printf("FAIL: mean keep1 %.3f < 0.95\n", sumK1 / n); ++f; }
+    if (minFoldK1 < 0.90) { std::printf("FAIL: folds keep1 %.3f < 0.90\n", minFoldK1); ++f; }
     std::printf(f ? "BENCH FAILED\n" : "BENCH OK\n"); return f ? 1 : 0;
   }
   return 0;

@@ -32,6 +32,8 @@ struct Params {
   float nlmH;                    // NLM 가중치 날카로움 (클수록 디테일 보존)
   float nlmGuide;                // NLM 가이드 엄격도 (0 = 끔). 클수록 완만한 구조를 강하게 지킨다
   float structUnit;              // 레벨2 루마 기울기의 노이즈 단위 (finalize_params에서 계산)
+  float tOfs;                    // 시간 필터: 순수 노이즈 거리 허용폭 (표준편차 배수)
+  float wien2, w2k, w2gate;      // 2단계 오라클 위너: 사용(>0), 노이즈 배수, 구조 보호 비율
   int   profTemporal;            // 1 = 프로파일이 프레임 간 차이로 측정됨(구조 오염 없음) -> 거친 대역 상한을 적용하지 않는다
 };
 // 노이즈 스펙트럼(프로파일의 대역별 sigma)에 맞춘 패치 거리 분포. 흰 노이즈 가정 대신 이 값으로 가중치를 정한다.
@@ -79,6 +81,7 @@ inline int halo_for(const Params& P) {
   if (P.radius > 0) { h += P.searchR + 2 + 1; if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
+  if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)
   return h < 2 ? 2 : h;
 }
 }  // namespace nr

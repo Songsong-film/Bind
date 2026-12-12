@@ -13,6 +13,8 @@ int main(int argc, char** argv) {
   if (!noprof) { float sg[3][kBands], cv[8]; std::vector<int> used;
     if (!analyze_cpu(src, (int)kv_d(kv, "gamma", 0), sg, cv, err, hasRoi ? roi : nullptr, &used)) { std::fprintf(stderr, "analyze: %s\n", err.c_str()); return 4; }
     kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8);
+    { AutoTune at = auto_tune(sg, false); KV d; d["lumaNR"] = std::to_string(at.lumaNR); d["chromaNR"] = std::to_string(at.chromaNR); d["detail"] = std::to_string(at.detail);   // 플러그인 분석 버튼과 같은 자동 설정
+      for (auto& p : d) if (!kv.count(p.first)) kv[p.first] = p.second; std::printf("auto: lumaNR %s chromaNR %s detail %s\n", kv["lumaNR"].c_str(), kv["chromaNR"].c_str(), kv["detail"].c_str()); }
     double t = 0; for (int b = 0; b < kBands; ++b) t += sg[0][b] * sg[0][b];
     std::printf("profile: %zu blocks; Y sigma total %.3f%%  bands(%%):", used.size() / 2, std::sqrt(t) * 100); for (int b = 0; b < kBands; ++b) std::printf(" %.3f", sg[0][b] * 100); std::printf("\n  Cb:"); for (int b = 0; b < kBands; ++b) std::printf(" %.3f", sg[1][b] * 100);
     std::printf("\n  curve:"); for (int i = 0; i < 8; ++i) std::printf(" %.2f", cv[i]); std::printf("\n"); }

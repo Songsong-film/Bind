@@ -284,7 +284,8 @@ NR_KERNEL(k_blur) NR_BEGIN NR_GUARD
 NR_END
 NR_KERNEL(k_sub) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], px = w * a.i[I_EH], i = y * w + x;
-  for (int c = 0; c < 3; ++c) arena[a.i[I_C] + c * px + i] = arena[a.i[I_A] + c * px + i] - arena[a.i[I_B] + c * px + i];
+  float sg = a.i[I_HASB] ? 1.0f : -1.0f;                     /* I_HASB: add instead of subtract */
+  for (int c = 0; c < 3; ++c) arena[a.i[I_C] + c * px + i] = arena[a.i[I_A] + c * px + i] + sg * arena[a.i[I_B] + c * px + i];
 NR_END
 
 /* ---- 6b) local SNR detail gate (0..1): 7x7 variance of the temporally filtered luma (A) against the expected noise variance.
@@ -363,6 +364,31 @@ NR_KERNEL(k_nlm) NR_BEGIN NR_GUARD
   GP float* O = arena + a.i[I_B];
   float ka = 1.0f - gate;                                      /* textured: apply less of the NLM result */
   O[i] = c0 + ka * a.f[F_AMT] * (acc0 / ws - c0); O[px + i] = c1 + ka * a.f[F_AMT + 1] * (acc1 / ws - c1); O[2 * px + i] = c2 + ka * a.f[F_AMT + 2] * (acc2 / ws - c2);
+NR_END
+
+/* ---- 7b) second pass (BM3D-style empirical Wiener): the first-pass result is the oracle. For each a-trous coefficient of the
+        noisy (temporally filtered) image DX, gain = Eo / (Eo + k*T^2) with Eo = local energy of the oracle coefficient DO (I_C).
+        Signal the first pass kept is passed through almost untouched; where the oracle shows no signal, noise is removed. */
+NR_KERNEL(k_wien2) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, rad = a.i[I_RAD];
+  float g = arena[a.i[I_G] + i];
+  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f);
+  float gate = a.f[F_W2GATE] * a.f[F_DETAIL] * arena[a.i[I_S] + i];
+  int stp = a.i[I_STEP] > 0 ? a.i[I_STEP] : 1;
+  for (int c = 0; c < 3; ++c) {
+    GP const float* DO = arena + a.i[I_C] + c * px;
+    float E = 0.0f; int n = 0;
+    for (int j = -rad; j <= rad; ++j) for (int k = -rad; k <= rad; ++k) { float v = nr_at(DO, w, h, x + k * stp, y + j * stp); E += v * v; ++n; }
+    E /= (float)n;
+    float o0 = DO[i]; E = 0.5f * (E + o0 * o0);              /* weight the centre coefficient more */
+    float T = a.f[F_T0 + c] * g * sc, T2 = a.f[F_W2K] * T * T;
+    float gw = E / (E + T2 + 1e-20f);
+    gw = gw + (1.0f - gw) * gate;
+    float v0 = arena[a.i[I_A] + c * px + i], amt = a.f[F_AMT + c], sh = a.f[F_SH + c];
+    float v1 = a.i[I_HASB] ? o0 : v0 * (gw + (1.0f - amt) * (1.0f - gw));   /* I_HASB: NLM-handled fine band -> keep the first-pass coefficient */   /* I_HASB: keep the oracle coefficient (NLM-handled bands) */
+    if (sh > 0.0f) { float boost = v1 * sh * 0.6f * gw; if (a.i[I_NOOVER]) boost = fminf(fmaxf(boost, -2.5f * T), 2.5f * T); v1 += boost; }
+    arena[a.i[I_B] + c * px + i] = (a.i[I_FIRST] ? 0.0f : arena[a.i[I_B] + c * px + i]) + v1;
+  }
 NR_END
 
 /* ---- 8) output: raw I_A, filtered I_B (+ residual I_C when I_HASB), mask I_M. grid = core region */
