@@ -78,7 +78,7 @@ python evaluate.py --dataset dataset --cli bind_cli.exe --backend cuda --out res
 1. 설치 프로그램으로 플러그인 설치 → Resolve 재시작 (**플러그인은 시작 시에만 로드**).
 2. Color 페이지 → OpenFX → Denoise → Bind. Resolve의 GPU 처리 모드(Preferences > Memory and GPU)에 따라 CUDA/OpenCL 사용.
 3. **로그 확인**: `C:\Users\Public\Bind\bind.log` — `backend: CUDA` 한 줄과 렌더 시간이 기록된다(30프레임마다 + 오류 시). `backend: CPU` 가 찍히면 GPU 모드로 호출되지 않은 것이다.
-4. 프로파일러 창: *Open Noise Profiler...* → 조정 → *Apply & Close* → *Import Profile*.
+4. 프로파일러 창: *Open Noise Profiler...* → 조정 → *Apply* (플러그인에 자동 적용).
 
 **Claude Code + Resolve 스크립팅 MCP로 자동화(선택)**
 - Claude Code를 내 PC에서 실행하고, 커뮤니티 MCP(`davinci-resolve-mcp` 등)를 등록하면 렌더/스틸 내보내기까지 자동화할 수 있다. **Resolve Studio 필요**.

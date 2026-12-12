@@ -64,7 +64,9 @@ struct AutoTune { double lumaNR, chromaNR, detail; int temporal; };
 inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours) {
   double s2 = 0; for (int b = 0; b < kBands; ++b) s2 += (double)sg[0][b] * sg[0][b];
   double s = std::sqrt(s2), t = std::log2(std::max(1e-6, s) / 0.003) / 3.0; t = std::min(1.0, std::max(-0.4, t));
-  AutoTune r; r.lumaNR = std::max(45.0, std::min(100.0, 60.0 + 40.0 * t)); r.chromaNR = std::min(100.0, std::max(60.0, 70.0 + 30.0 * t));
+  // 동영상(이웃 프레임 있음): 시간 필터가 노이즈 대부분을 지우므로 공간 제거량을 낮춰 디테일 우선. 단일 프레임은 공간 필터가 주 수단
+  AutoTune r; r.lumaNR = hasNeighbours ? std::max(30.0, std::min(70.0, 35.0 + 35.0 * t)) : std::max(40.0, std::min(85.0, 45.0 + 40.0 * t));
+  r.chromaNR = std::min(100.0, std::max(60.0, 70.0 + 30.0 * t));
   r.detail = 55.0 - 15.0 * std::min(1.0, std::max(0.0, t)); r.temporal = hasNeighbours ? std::max(1, std::min(kMaxR, (int)std::lround(1.0 + 3.0 * std::max(0.0, t)))) : 0;
   return r;
 }

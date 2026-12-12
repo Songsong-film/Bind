@@ -119,7 +119,7 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
 
   // --- 노이즈 프로파일 (Neat Video 의 Device Noise Profile 에 해당): 별도 창에서 노이즈를 시각화하며 만든다
   dBtn(ps, "openProfiler", "Open Noise Profiler...", nullptr);
-  dBtn(ps, "importProfile", "Import Profile from Profiler", nullptr);
+  { OfxPropertySetHandle h = defP(ps, kOfxParamTypePushButton, "importProfile", "Import Profile from Profiler", nullptr); gProp->propSetInt(h, kOfxParamPropSecret, 0, 1); }   // 숨김: 프로파일러의 Apply 가 자동으로 적용 (이전 프로젝트 호환용으로만 유지)
   dBtn(ps, "quickProfile", "Quick Auto Profile (current frame)", nullptr);
   dBtn(ps, "resetProfile", "Reset Profile (use generic)", nullptr);
   // --- 핵심 컨트롤 6개
@@ -291,6 +291,7 @@ static OfxStatus quickProfile(Inst* i, double t) {
   nr_log(std::string("quick profile: ") + (info.temporal ? "temporal" : "spatial (single frame)") + ", blocks=" + std::to_string(info.blocks));
   return kOfxStatOK;
 }
+static OfxStatus importProfile(Inst* i, bool quiet);
 static OfxStatus openProfiler(Inst* i, double t) {
   std::string dir = nr::session_dir(); nr::make_dirs(dir);
   std::string exe = nr::module_dir((const void*)&anchorFn) +
@@ -318,12 +319,17 @@ static OfxStatus openProfiler(Inst* i, double t) {
   if (!ok) { notify(i, "Could not write the session files: " + err, true); return kOfxStatFailed; }
   nr::write_kv(dir + "/settings.txt", kv);
   nr::KV meta; meta["crop"] = std::to_string(cx0) + " " + std::to_string(cy0) + " " + std::to_string(cw) + " " + std::to_string(ch); meta["offsets"] = offs; nr::write_kv(dir + "/session.txt", meta);
-  if (!nr::launch_process(exe, dir, err)) { notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
-  return kOfxStatOK;   // 프로파일러에서 Apply & Close 한 뒤 'Import Profile from Profiler' 를 누른다
+  // 프로파일러 창이 닫힐 때까지 기다린 뒤(모달), Apply 로 닫혔으면 결과를 바로 파라미터에 넣는다. Cancel/창 닫기는 아무것도 바꾸지 않는다.
+  nr_log("profiler: opened, waiting");
+  if (!nr::run_process_wait(exe, dir, err)) { notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
+  nr::KV res = nr::read_kv(dir + "/result.txt");
+  if (!res.empty() && res["applied"] == "1") { nr_log("profiler: applied"); return importProfile(i, true); }
+  nr_log("profiler: cancelled");
+  return kOfxStatOK;
 }
-static OfxStatus importProfile(Inst* i) {
+static OfxStatus importProfile(Inst* i, bool quiet) {
   nr::KV kv = nr::read_kv(nr::session_dir() + "/result.txt");
-  if (kv.empty() || kv["applied"] != "1") { notify(i, "No profiler result found.\nOpen the profiler, adjust, and press 'Apply & Close' first.", false); return kOfxStatOK; }
+  if (kv.empty() || kv["applied"] != "1") { if (!quiet) notify(i, "No profiler result found.\nOpen the profiler, adjust, and press 'Apply' first.", false); return kOfxStatOK; }
   struct M { const char* key; const char* param; bool isInt; };
   static const M map[] = { { "lumaNR", "lumaNR", false }, { "chromaNR", "chromaNR", false }, { "temporal", "temporal", true }, { "detail", "detail", false }, { "sharpen", "sharpen", false },
     { "blend", "blend", false }, { "quality", "quality", true }, { "motion", "motion", true }, { "coarse", "coarse", false }, { "flicker", "flicker", false }, { "repeat", "repeat", false },
@@ -339,7 +345,7 @@ static OfxStatus instanceChanged(Inst* i, OfxPropertySetHandle in) {
   gProp->propGetString(in, kOfxPropType, 0, &type); gProp->propGetString(in, kOfxPropName, 0, &name); gProp->propGetDouble(in, kOfxPropTime, 0, &t);
   if (!type || !name || std::strcmp(type, kOfxTypeParameter)) return kOfxStatReplyDefault;
   if (!std::strcmp(name, "openProfiler")) return openProfiler(i, t);
-  if (!std::strcmp(name, "importProfile")) return importProfile(i);
+  if (!std::strcmp(name, "importProfile")) return importProfile(i, false);
   if (!std::strcmp(name, "quickProfile")) return quickProfile(i, t);
   if (!std::strcmp(name, "resetProfile")) { setI(i, "hasProfile", 0); setD(i, "lumaNR", 0); setD(i, "chromaNR", 0); setI(i, "temporal", 0); setD(i, "detail", 50); return kOfxStatOK; }
   return kOfxStatReplyDefault;

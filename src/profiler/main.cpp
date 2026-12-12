@@ -140,7 +140,9 @@ int main(int argc, char** argv) {
 #else
   const char* glsl = "#version 130";
 #endif
+  glfwWindowHint(GLFW_FLOATING, GLFW_TRUE);   // 플러그인이 이 창이 닫힐 때까지 기다리므로(모달) 항상 위에 둔다
   GLFWwindow* win = glfwCreateWindow(1560, 940, "Bind - Noise Profiler", nullptr, nullptr); if (!win) return 5;
+  glfwFocusWindow(win);
   glfwMakeContextCurrent(win); glfwSwapInterval(1);
   IMGUI_CHECKVERSION(); ImGui::CreateContext(); ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr; ImGui::StyleColorsDark();
   float sx = 1, sy = 1;
@@ -246,9 +248,9 @@ int main(int argc, char** argv) {
     }
     ImGui::EndChild();
     ImGui::Separator();
-    if (ImGui::Button("Apply && Close", ImVec2(180 * std::max(1.f, sx), 0))) { write_kv(a.dir + "/result.txt", to_kv(a, true)); applied = true; glfwSetWindowShouldClose(win, GLFW_TRUE); }
+    if (ImGui::Button("Apply", ImVec2(180 * std::max(1.f, sx), 0))) { write_kv(a.dir + "/result.txt", to_kv(a, true)); applied = true; glfwSetWindowShouldClose(win, GLFW_TRUE); }
     ImGui::SameLine(); if (ImGui::Button("Cancel", ImVec2(120 * std::max(1.f, sx), 0))) glfwSetWindowShouldClose(win, GLFW_TRUE);
-    ImGui::SameLine(); ImGui::TextDisabled("After closing, press 'Import Profile' in the plugin.");
+    ImGui::SameLine(); ImGui::TextDisabled("Apply sends the profile and settings to the plugin. Resolve waits while this window is open.");
     ImGui::End();
     if (changed) { clamp_preview(a); request_preview(a); }
     ImGui::Render(); int fw, fh; glfwGetFramebufferSize(win, &fw, &fh); glViewport(0, 0, fw, fh); glClearColor(0.1f, 0.1f, 0.1f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
