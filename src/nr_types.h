@@ -35,6 +35,8 @@ struct Params {
   float tOfs;                    // 시간 필터: 순수 노이즈 거리 허용폭 (표준편차 배수)
   float wien2, w2k, w2gate;      // 2단계 오라클 위너: 사용(>0), 노이즈 배수, 구조 보호 비율
   int   profTemporal;            // 1 = 프로파일이 프레임 간 차이로 측정됨(구조 오염 없음) -> 거친 대역 상한을 적용하지 않는다
+  int   tGuide;                  // 시간 필터 가이드 매칭: 1 = 각 프레임을 가볍게 흐린 루마(가이드)로 모션 후보/오프셋을 고르고 거리 가중치를 더한다 (선택 편향 감소). 0 = 이전 방식
+  float tgW, tgOfs, tgBias, tgSkip, tgNW;   // 가이드 거리 폭(sd 배수), 허용 오프셋(sd 배수), 탐색 오프셋이 이겨야 하는 여유(sd 배수), 탐색 시작 문턱(sd 배수), 노이즈 패치 거리 폭 배율
 };
 // 노이즈 스펙트럼(프로파일의 대역별 sigma)에 맞춘 패치 거리 분포. 흰 노이즈 가정 대신 이 값으로 가중치를 정한다.
 // (카메라 노이즈는 디모자이크/압축으로 공간 상관이 있어 같은 패치 거리라도 분포가 훨씬 넓다)
@@ -42,6 +44,7 @@ struct NoiseCalib {
   float tD0, tSD;                // 시간 필터 3x3 패치 거리(Y 0.5 + Cb 0.25 + Cr 0.25)의 평균/표준편차 (순수 노이즈)
   float nD0[8], nSD;             // NLM 5x5 루마 패치 거리: 탐색 링(1..8)별 평균, 표준편차
   float gD0[8], gSD;             // NLM 가이드(흐린 루마) 차이의 제곱: 링별 평균, 표준편차
+  float tgD0, tgSD;              // 시간 필터 가이드 패치(3x3, 한 번 흐린 루마) 거리의 평균/표준편차 (순수 노이즈)
 };
 NoiseCalib calibrate_noise(const Params& P);   // nr_pipeline.cpp (결과는 프로파일별로 캐시)
 inline void finalize_params(Params& P) {
@@ -78,7 +81,7 @@ inline int mv_radius_coarse(const Params& P) { return (P.motionRange + 3) / 4; }
 // (이전 버전의 고정값 66 은 가장 거친 레벨의 수축 창을 빠뜨려 타일 경계에서 아주 작은 차이가 생길 수 있었다)
 inline int halo_for(const Params& P) {
   int h = 0;
-  if (P.radius > 0) { h += P.searchR + 2 + 1; if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) + 3 + 2; }
+  if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0); if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)

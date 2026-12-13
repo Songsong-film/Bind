@@ -41,6 +41,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   static const int mr[4] = { 0, 8, 16, 32 }; int m = (int)kv_d(kv, "motion", 2); P.motionRange = mr[std::max(0, std::min(3, m))];
   // 화소별 오프셋 탐색(±searchR): 노이즈 낀 패치 거리의 최소값으로 고르면 센터와 노이즈가 닮은 이웃 표본이 뽑히는 선택 편향이 생겨 노이즈가 덜 평균된다
   // (실촬영 영상 2종의 홀드아웃 오차와 클립 노이즈 합성 벤치에서 모두 탐색을 줄일수록 좋았다). 움직임은 블록 모션 벡터 후보(자기 + 이웃 블록)로 따라간다. tSearch 로 이전 값(1~2)을 쓸 수 있다.
+  const bool tg = kv_d(kv, "tGuide", 1) > 0.5;
   P.searchR = (int)kv_d(kv, "tSearch", 0);
   P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
@@ -53,6 +54,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   for (int b = 0; b < kBands; ++b) { P.sLevelB[b] = 1.f; P.sAmtB[b] = b < 3 ? 1.f : (b == 3 ? coarse : coarse * 0.3f); P.sAmtBC[b] = b < 3 ? 1.f : coarseC; }
   P.detail = detail;
   P.tOfs = (float)kv_d(kv, "tOfs", 1);
+  P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
   P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);
   if (quality >= 1) { P.nlm = quality >= 2 ? 5 : 3; P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);

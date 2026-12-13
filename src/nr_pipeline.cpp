@@ -41,6 +41,21 @@ static NoiseCalib compute_calib(const Params& P) {
     }
     double mu = s / n; K.tD0 = (float)mu; K.tSD = (float)std::sqrt(std::max(1e-6, s2 / n - mu * mu));
   }
+  { // 시간 필터 가이드: 각 프레임의 루마를 한 번(간격 1) 흐린 값의 3x3 패치 거리 (k_distY 와 같은 식, 가이드 평면 기준)
+    std::vector<float> gA(N), gB(N), t1(N); const float lf = P.localFlicker;
+    auto blur1 = [&](const std::vector<float>& in, std::vector<float>& o) {
+      for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) { float a = 0; for (int t = -2; t <= 2; ++t) a += k1[t + 2] * in[y * S + wrap(x + t)]; t1[y * S + x] = a; }
+      for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) { float a = 0; for (int t = -2; t <= 2; ++t) a += k1[t + 2] * t1[wrap(y + t) * S + x]; o[y * S + x] = a; } };
+    blur1(A[0], gA); blur1(B[0], gB);
+    double s = 0, s2 = 0; int n = 0;
+    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
+      float d[9], m = 0; int i = 0;
+      for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k, ++i) { int q = wrap(y + j) * S + wrap(x + k); d[i] = gB[q] - gA[q]; m += d[i]; }
+      m /= 9.f; float e = 0; for (int q = 0; q < 9; ++q) { float t = d[q] - lf * m; e += t * t; }
+      float D = e / 9.f * inv[0]; s += D; s2 += (double)D * D; ++n;
+    }
+    double mu = s / n; K.tgD0 = (float)mu; K.tgSD = (float)std::sqrt(std::max(1e-12, s2 / n - mu * mu));
+  }
   { // NLM: 같은 프레임 안 두 위치의 5x5 루마 패치 거리. 상관된 노이즈는 가까운 위치일수록 거리가 작다 -> 링별 평균
     double s[9] = {}, s2a = 0, sa = 0; int n[9] = {}; int na = 0;
     for (int y = 0; y < S; y += 3) for (int x = 0; x < S; x += 3)
@@ -105,7 +120,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const int rw = J.rx2 - J.rx1, rh = J.ry2 - J.ry1;
   if (rw <= 0 || rh <= 0) return true;
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
-  const int planes = 3 * nU + 19 + (w2 ? 3 : 0), Hh = halo_for(P);
+  const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
+  const int planes = 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
   const bool useME = P.motionRange > 0 && nNb > 0;
 
   // 프레임 통계 영역 (이미지 단위, 타일과 무관)
@@ -158,7 +174,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oFr = 0, oCL = 3 * nU * px, oT = oCL + 3 * px, oG = oT + 3 * px, oM = oG + px, oN = oM + px, oD = oN + 3 * px, oO = oD + 3 * px, oS = oO + 3 * px;
     const int dsw = (ew + 3) / 4, dsh = (eh + 3) / 4, dsPx = dsw * dsh, cbw = (dsw + 7) / 8, cbh = (dsh + 7) / 8, bw = (ew + 15) / 16, bh = (eh + 15) / 16;
     const int oDB = oS + px;                                   // w2 전용: 레벨별 오라클 계수
-    const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oEnd = oMVF + nNb * bw * bh * 2;
+    const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oEnd = oGd + (tg ? nU * px : 0);
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q]; a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
@@ -173,6 +189,12 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       a.f[F_DTHR] = P.dustAggr ? 2.5f + 3.5f * (1.f - P.dustThr) : 3.5f + 3.5f * (1.f - P.dustThr);
       a.f[F_DCONS] = P.dustAggr ? 3.f : 2.f; a.f[F_DAMT] = P.dustAmt; a.f[F_SIGY] = P.sig0[0];
       be.launch(K_DUST, ew, eh, a, arena, arena, arena, arena); cenOff = oCL;
+    }
+    if (tg) {                                                   // 가이드: 루마를 한 번(간격 1) 흐린 평면. 센터는 먼지 제거된 평면 기준
+      for (int s2 = 0; s2 < nU; ++s2) {
+        KArgs b = base(0); b.i[I_NCH] = 1; b.i[I_STEP] = 1; b.i[I_A] = s2 == 0 ? cenOff : oFr + 3 * s2 * px; b.i[I_B] = oD; b.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
+        b.i[I_A] = oD; b.i[I_B] = oGd + s2 * px; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
+      }
     }
     if (useME) {                                                // 모션 추정: 1/4 해상도 거친 탐색 -> 풀해상도 정밀 탐색
       const int mrc = mv_radius_coarse(P);
@@ -197,6 +219,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       const float tau = 0.5f * (K.tSD / tsdW) * std::max(0.1f, P.tLevel);
       a.f[F_INVTAU] = 1.f / tau; a.f[F_TD0] = K.tD0 + P.tOfs * K.tSD; a.f[F_TSD] = K.tSD; a.f[F_TSKIP] = K.tD0 + 1.38f * K.tSD;
       a.f[F_LF] = P.localFlicker; a.f[F_AMOUNT] = P.tAmount; a.f[F_PEN] = 0.3f * (K.tSD / tsdW);
+      if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW; }
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
     if (P.spatial || P.sharpen) {   // 국소 SNR 게이트: 디테일이 뚜렷한 곳은 공간 NR을 약하게

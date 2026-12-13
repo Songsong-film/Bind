@@ -229,6 +229,8 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
   float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
   int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME];
+  int guideOff = a.i[I_TGD]; int useG = guideOff > 0;     /* guide matching: offsets are chosen on lightly blurred luma, so the choice barely depends on the noise of the averaged samples */
+  GP const float* gcen = arena + guideOff;
   int bx0 = x >> 4, by0 = y >> 4;
   int bxa = nr_clampi(bx0 + (((x & 15) < 8) ? -1 : 1), 0, bw - 1), bya = nr_clampi(by0 + (((y & 15) < 8) ? -1 : 1), 0, bh - 1);
   bx0 = nr_clampi(bx0, 0, bw - 1); by0 = nr_clampi(by0, 0, bh - 1);
@@ -236,31 +238,40 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     if (info[(n + 1) * 4] < 0.5f) continue;
     ++used;
     GP const float* nbn = nb + n * 3 * px;
+    GP const float* gnb = arena + guideOff + (n + 1) * px;
     float fo0 = info[(n + 1) * 4 + 1], fo1 = info[(n + 1) * 4 + 2], fo2 = info[(n + 1) * 4 + 3];
     float e[3]; int cx = 0, cy = 0;
     float D = nr_distFull(cen, nbn, px, w, h, x, y, 0, 0, fo0, fo1, fo2, inv0, inv1, inv2, lf, e);
-    if (D > a.f[F_TSKIP]) {                              /* static areas skip the search (threshold calibrated to the noise) */
+    float DG = 0.0f;                                     /* guide distance of the chosen offset */
+    if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, 0, 0, fo0, inv0, lf);
+    if (useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP])) {   /* static areas skip the search (threshold calibrated to the noise) */
+      GP const float* sc_ = useG ? gcen : cen; GP const float* sn_ = useG ? gnb : nbn;   /* plane pair the offsets are chosen on (a Y plane comes first in a frame group) */
+      float zeroBias = useG ? a.f[F_TGBIAS] : 0.86f * a.f[F_TSD];
+      float bestY = nr_distY(sc_, sn_, w, h, x, y, 0, 0, fo0, inv0, lf) + zeroBias;   /* zero vector competes with a small bias */
       if (useME) {                                       /* motion vector candidates: own block + nearest neighbours */
         GP const float* mv = arena + a.i[I_MVF] + n * bw * bh * 2;
-        float bestY = nr_distY(cen, nbn, w, h, x, y, 0, 0, fo0, inv0, lf) + 0.86f * a.f[F_TSD];   /* zero vector competes with a small bias */
         for (int q = 0; q < 4; ++q) {
           int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0;
           int mx = (int)mv[(byy * bw + bxx) * 2], my = (int)mv[(byy * bw + bxx) * 2 + 1];
-          float dy2 = nr_distY(cen, nbn, w, h, x, y, mx, my, fo0, inv0, lf);
+          float dy2 = nr_distY(sc_, sn_, w, h, x, y, mx, my, fo0, inv0, lf);
           if (dy2 < bestY) { bestY = dy2; cx = mx; cy = my; }
         }
       }
-      float bestY = 1e30f; int bx = cx, by = cy;
+      float bestS = 1e30f; int bx = cx, by = cy;
       if (S > 0) for (int oy = -S; oy <= S; ++oy) for (int ox = -S; ox <= S; ++ox) {
-        float dy = nr_distY(cen, nbn, w, h, x, y, cx + ox, cy + oy, fo0, inv0, lf) + pen * (float)(ox * ox + oy * oy);
-        if (dy < bestY) { bestY = dy; bx = cx + ox; by = cy + oy; }
+        float dy = nr_distY(sc_, sn_, w, h, x, y, cx + ox, cy + oy, fo0, inv0, lf) + pen * (float)(ox * ox + oy * oy);
+        if (dy < bestS) { bestS = dy; bx = cx + ox; by = cy + oy; }
       }
       if (bx != 0 || by != 0) {
         float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, inv0, inv1, inv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
-        if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
+        if (useG) {                                      /* the guide decided: take the searched offset only if it beats the zero offset there */
+          float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, inv0, lf);
+          if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
+        } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
       }
     }
-    float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau);
+    float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
+    if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
     acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
     ws += wt; w2 += wt * wt;
   }
