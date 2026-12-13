@@ -99,3 +99,29 @@ python evaluate.py --dataset dataset --cli bind_cli.exe --backend cuda --out res
 3. 다른 카메라/코덱으로 확장하며 회귀 확인: 한 카메라를 개선하다가 다른 카메라가 나빠지지 않는지 같은 명령으로 전체 데이터셋을 재평가한다.
 4. 카메라마다 노이즈 특성이 크게 다르면(예: 강한 색 노이즈, H.264 블록 노이즈) 해당 유형을 알고리즘에 반영.
 5. 안정되면 프리셋(카메라/ISO별 설정)과 프로파일 저장·불러오기를 추가.
+
+## 7. 공개 실촬영 데이터셋으로 auto_tune 점검 (내 촬영본이 없을 때)
+촬영본이 준비되기 전에도 여러 카메라·ISO 에서 `auto_tune` 이 합당한지 볼 수 있도록, 공개 데이터셋 **NIND**(Natural Image Noise Dataset, Brummer & De Vleeschouwer, CVPRW 2019; Wikimedia Commons, 파일별 CC0 / CC BY 4.0 / 공개 도메인)의 (고ISO 노이즈, 저ISO 기준) 쌍으로 평가하는 도구를 두었다.
+Fujifilm X-T1, Canon 500D/6D/7D/D60, Nikon Z6/D40, Panasonic GH1 의 680쌍(ISO 사다리, 정적 장면). 대용량 데이터는 저장소에 넣지 않고 스크립트로 받는다.
+```
+pip install numpy pyarrow opencv-python-headless
+python tools/fetch_real_noise.py --out realset            # 약 470 MB 내려받아 realset/ 에 .nrpf 와 manifest.csv, ATTRIBUTION.csv 생성
+g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+./nr_real_eval realset --set val --diag --quiet           # 카메라별 / ISO별 요약. --set tune|val|all, --cam, --stride, --csv, --grid, --coef, --oracle
+```
+- 단일 프레임(정지 이미지) 경로만 평가한다: `analyze_cpu` → `auto_tune` → `params_from_settings` → `run_pipeline`. NIND 에는 같은 ISO 연속 프레임이 거의 없어 시간 필터(동영상 경로)는 평가할 수 없고, `auto_tune(…, hasNeighbours=true)` 계수는 합성 벤치(`nr_bench`)로만 검증한다 → 실제 연속 프레임은 위 2~4장 방법으로 촬영해 평가한다.
+- 지표: `gain`(기준 대비 PSNR 개선, dB), `keep1/2/3`(대역별 신호 보존 = `<out,ref>/<in,ref>`, 1.0 = 손상 없음), `err1`, `cgain/ckeep`(색차), `est/true`(`--diag`: 자동 프로파일 σ / 실제 노이즈 σ, 1.0 = 정확). 기준 영상은 저ISO 촬영본이라 자체 노이즈가 조금 있어 절대값보다 설정끼리의 비교에 쓴다.
+- 장면 이름 해시로 tune(3/4) / val(1/4) 로 나눠 같은 장면의 ISO 들이 한쪽에만 들어간다. 계수는 tune 으로 고르고 val 로 확인한다. `nr_bench` 는 `at.still.tDiv=5` 처럼 `at.` 접두로 같은 계수를 바꿔 볼 수 있다.
+
+**2026-12 점검 결과 (val 142장, quality=1)** — `auto_tune` 변경 전 → 후
+| 구분 | gain(dB) | keep1 | keep2 | keep3 | ckeep | est/true |
+|---|---|---|---|---|---|---|
+| 전체 | +3.25 → +2.89 | 0.804 → 0.844 | 0.889 → 0.908 | 0.944 → 0.952 | 0.729 → 0.761 | 2.03 → 1.15 |
+| ISO ≤ 400 | +0.79 → +0.86 | 0.899 → 0.929 | 0.961 → 0.972 | 0.985 → 0.989 | 0.877 → 0.901 | 3.21 → 1.31 |
+| ISO 401–1600 | +2.50 → +2.16 | 0.827 → 0.872 | 0.914 → 0.934 | 0.956 → 0.965 | 0.804 → 0.840 | 2.34 → 1.17 |
+| ISO 1601–6400 | +3.62 → +3.11 | 0.803 → 0.848 | 0.899 → 0.921 | 0.954 → 0.963 | 0.701 → 0.737 | 1.80 → 1.13 |
+| ISOH(확장) | +5.09 → +4.63 | 0.705 → 0.741 | 0.787 → 0.809 | 0.886 → 0.895 | 0.579 → 0.607 | 1.31 → 1.04 |
+- 발견 1: 단일 프레임 자동 프로파일의 거친 대역 σ 가 질감에 오염되어 `auto_tune` 이 노이즈 총량을 평균 2배(저ISO 3배 이상) 크게 봤다. 렌더는 이미 `cap_coarse_sigma` 로 이 값을 제한해 쓰므로, `auto_tune` 도 같은 상한을 적용한 σ 로 판단하도록 맞췄다(동영상 경로는 프레임 간 차이 프로파일이라 그대로).
+- 발견 2: 노이즈 정도 t 가 σ 2.4% 에서 포화해 ISO 800 이상이 모두 최대 강도(85/100)로 처리됐다. 실촬영 σ 는 0.5~15% 에 걸쳐 있어 단일 프레임의 t 척도를 넓혔다(`tDiv` 3 → 5: 9.6% 에서 포화). 디테일 보호는 55-15t → 70-10t.
+- 효과는 "디테일 우선"쪽 이동이다: 평균 −0.2~−0.4 dB 로 노이즈 제거는 약간 줄고 keep1 +0.04. 저ISO 는 둘 다 좋아졌다. 평가 지표 `gain + 20·평균(keep1..3)` 기준으로 계수 조합들의 차이는 0.2 이내의 평탄한 구간이라(`lumaNR` 최대/최소, 색차 계수, `noiseLevel` 도 마찬가지) 그 밖의 계수는 바꾸지 않았다.
+- 한계: NIND 는 정적 장면 단일 프레임이고 이미지 가운데 384x384 크롭(9블록)에서 프로파일을 추정했다. 전체 프레임·동영상·로그 촬영본은 별도 확인이 필요하다. 합성 주름 장면(`single/dark-folds`)이 낮은 σ 구간의 제거량 하한(lumaNR ≥ 43, 색차 ≥ 68)을 정하므로, 이 구간을 더 약하게 하려면 벤치 기준(평균 +9.0 dB)과 함께 다시 정해야 한다.
