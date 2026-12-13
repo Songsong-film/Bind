@@ -1,6 +1,7 @@
 // nr_cpu.cpp - CPU 백엔드(폴백: GPU를 쓸 수 없을 때) + Auto Profile 분석
 #include <random>
 #include "nr_api.h"
+#include "nr_bufcache.h"
 #include "nr_kernels.h"       // CPU 버전으로 컴파일된 동일 커널
 #include <thread>
 #include <mutex>
@@ -13,21 +14,19 @@ namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
 const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2 };
 
-struct HostPool {   // 큰 버퍼 재사용 (캐시는 최대 kMaxCached 개, 넘치면 바로 해제)
-  static constexpr size_t kMaxCached = 4;
-  std::mutex m; std::multimap<size_t, float*> freeBlocks; std::map<float*, size_t> sizes;
+struct HostPool {   // 큰 버퍼 재사용 (정책: nr_bufcache.h)
+  std::mutex m; FreeList<float*> cache; std::map<float*, size_t> sizes;
   float* get(size_t n) {
-    std::lock_guard<std::mutex> g(m);
-    auto it = freeBlocks.lower_bound(n);
-    if (it != freeBlocks.end() && it->first <= n + n / 4) { float* p = it->second; freeBlocks.erase(it); return p; }
-    float* p = (float*)std::malloc(n * sizeof(float)); if (p) sizes[p] = n; return p;
+    std::lock_guard<std::mutex> g(m); float* p = nullptr;
+    if (cache.take(n * sizeof(float), p)) return p;
+    cache.clear([this](float* q) { sizes.erase(q); std::free(q); });   // 맞는 것이 없으면 남은 캐시를 먼저 돌려줘 피크 메모리를 줄인다
+    p = (float*)std::malloc(n * sizeof(float)); if (p) sizes[p] = n; return p;
   }
   void put(float* p) {
     if (!p) return; std::lock_guard<std::mutex> g(m);
-    if (freeBlocks.size() >= kMaxCached) { auto it = freeBlocks.begin(); sizes.erase(it->second); std::free(it->second); freeBlocks.erase(it); }   // 가장 작은 것부터 버린다
-    freeBlocks.insert({ sizes[p], p });
+    cache.put(p, sizes[p] * sizeof(float), [this](float* q) { sizes.erase(q); std::free(q); });
   }
-  void trim() { std::lock_guard<std::mutex> g(m); for (auto& kv : freeBlocks) { sizes.erase(kv.second); std::free(kv.second); } freeBlocks.clear(); }
+  void trim() { std::lock_guard<std::mutex> g(m); cache.clear([this](float* q) { sizes.erase(q); std::free(q); }); }
   ~HostPool() { for (auto& kv : sizes) std::free(kv.first); }
 };
 HostPool& pool() { static HostPool p; return p; }

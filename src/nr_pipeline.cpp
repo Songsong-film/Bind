@@ -116,8 +116,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
 
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
   size_t budget = std::min(J.tileBytes, std::min(be.maxAllocBytes(), (size_t)6 << 30));
-  TilePlan tp; void* arena = nullptr; size_t offStat = 0;
+  TilePlan tp; void* arena = nullptr; size_t offStat = 0; int attempts = 0;
   for (int attempt = 0; attempt < 8 && !arena; ++attempt) {
+    attempts = attempt + 1;
     tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = tp.extPx * planes;
     if (offStat + statFloats >= (size_t)0x7fffffff) { budget /= 2; continue; }   // 커널 오프셋은 32비트
     arena = be.alloc(offStat + statFloats);
@@ -127,6 +128,12 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   if (!arena) { err = "out of memory (work buffer)"; if (outOfMemory) *outOfMemory = true; return false; }
   const size_t offInfo = offStat + (size_t)nU * rows * 6;
   const int coreW = tp.coreW, coreH = tp.coreH; const size_t extPx = tp.extPx;
+  if (J.planOut) {
+    TilePlanInfo& o = *J.planOut; o = TilePlanInfo(); o.nFrames = nU; o.planes = planes; o.halo = Hh; o.coreW = coreW; o.coreH = coreH;
+    o.tilesX = (rw + coreW - 1) / coreW; o.tilesY = (rh + coreH - 1) / coreH; o.arenaBytes = (offStat + statFloats) * sizeof(float); o.budgetBytes = budget; o.allocAttempts = attempts;
+    double px = 0; for (int y0 = 0; y0 < rh; y0 += coreH) for (int x0 = 0; x0 < rw; x0 += coreW) px += (double)(std::min(coreW, rw - x0) + 2 * Hh) * (std::min(coreH, rh - y0) + 2 * Hh);
+    o.overlap = px / ((double)rw * rh);   // 가장자리 타일도 이미지 밖 헤일로까지 계산하므로(경계 복제) 같은 식으로 센다
+  }
 
   const float inv[3] = { 1.f / std::max(1e-12f, P.sig0[0]*P.sig0[0]), 1.f / std::max(1e-12f, P.sig0[1]*P.sig0[1]), 1.f / std::max(1e-12f, P.sig0[2]*P.sig0[2]) };
   const NoiseCalib K = calibrate_noise(P);
