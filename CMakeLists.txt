@@ -27,7 +27,24 @@ if(EXISTS "${OFX_INCLUDE_DIR}/openfx/ofxCore.h")
 elseif(NOT EXISTS "${OFX_INCLUDE_DIR}/ofxCore.h")
   message(FATAL_ERROR "ofxCore.h not found under ${OFX_INCLUDE_DIR}")
 endif()
-set(BIND_VERSION "1.0.0" CACHE STRING "Plugin version")
+
+# 버전은 저장소 루트의 VERSION 파일 한 곳에서 관리한다. (-DBIND_VERSION=... 으로 덮어쓸 수 있고, CI 는 태그 v* 에서 값을 가져와 VERSION 과 일치하는지 검사한다)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/VERSION")
+if(NOT BIND_VERSION)
+  file(STRINGS "${CMAKE_SOURCE_DIR}/VERSION" BIND_VERSION LIMIT_COUNT 1)
+endif()
+string(STRIP "${BIND_VERSION}" BIND_VERSION)
+if(NOT BIND_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+  message(FATAL_ERROR "BIND_VERSION must look like MAJOR.MINOR.PATCH (got '${BIND_VERSION}')")
+endif()
+set(BIND_VERSION_MAJOR ${CMAKE_MATCH_1})
+set(BIND_VERSION_MINOR ${CMAKE_MATCH_2})
+message(STATUS "Bind version ${BIND_VERSION}")
+
+# OpenFX 플러그인 식별자 (역DNS). 바꾸면 Resolve 가 다른 플러그인으로 인식하므로 릴리스 후에는 바꾸지 말 것.
+set(BIND_PLUGIN_ID "com.bindofx.bind" CACHE STRING "OpenFX plugin identifier / macOS bundle identifier")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gen")
+configure_file(packaging/bind_config.h.in "${CMAKE_CURRENT_BINARY_DIR}/gen/bind_config.h" @ONLY)
 
 # CI용: GPU 백엔드가 조용히 빠진 채(CPU 전용) 설치 프로그램이 만들어지는 것을 막는다
 option(BIND_REQUIRE_BACKENDS "Fail configure if CUDA (Win/Linux) or Metal (macOS) backend is unavailable" OFF)

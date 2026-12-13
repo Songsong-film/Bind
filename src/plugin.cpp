@@ -19,6 +19,7 @@
 #include "nr_settings.h"
 #include "rimg.h"
 #include "platform_proc.h"
+#include "bind_config.h"
 #include <map>
 #include <memory>
 #include <algorithm>
@@ -38,7 +39,7 @@
 #endif
 
 static OfxHost* gHost; static OfxPropertySuiteV1* gProp; static OfxImageEffectSuiteV1* gEff; static OfxParameterSuiteV1* gParam; static OfxMessageSuiteV1* gMsg;
-static const char* kPluginId = "com.example.bind";
+static const char* kPluginId = BIND_PLUGIN_ID;   // bind_config.h (CMake 가 생성)
 static void anchorFn() {}
 // 로그 파일: Windows C:\\Users\\Public\\Bind\\bind.log, macOS/Linux /tmp/Bind-<uid>/bind.log (GUI 실행에서는 stderr 가 보이지 않으므로 파일에 남긴다)
 static void nr_log(const std::string& msg) {
@@ -391,6 +392,6 @@ static OfxStatus mainEntry(const char* action, const void* handle, OfxPropertySe
   return kOfxStatReplyDefault;
 }
 static void setHost(OfxHost* h) { gHost = h; }
-static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, 1, 0, setHost, mainEntry };
+static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, BIND_VERSION_MAJOR, BIND_VERSION_MINOR, setHost, mainEntry };
 NR_EXPORT int OfxGetNumberOfPlugins(void) { return 1; }
 NR_EXPORT OfxPlugin* OfxGetPlugin(int n) { return n == 0 ? &gPlugin : nullptr; }
