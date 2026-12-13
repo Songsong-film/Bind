@@ -1,6 +1,6 @@
 # Bind — DaVinci Resolve OpenFX 노이즈 리덕션 (v1.0.0)
 
-> 이전 이름: ReImage. v1.0.0 에서 이름을 **Bind** 로 바꿨습니다. 플러그인 ID(`com.example.bind`)와 설치 폴더(`Bind.ofx.bundle`)가 바뀌어 Resolve 가 새 플러그인으로 인식하므로, 기존 ReImage 설치를 지우고 클립에 Bind 를 다시 적용해야 합니다. 임시 파일 경로도 `...\Public\Bind\bind.log` 로 바뀌었습니다.
+> 이전 이름: ReImage. v1.0.0 에서 이름을 **Bind** 로 바꿨습니다. 플러그인 ID(`com.bindofx.bind`)와 설치 폴더(`Bind.ofx.bundle`)가 바뀌어 Resolve 가 새 플러그인으로 인식하므로, 기존 ReImage 설치를 지우고 클립에 Bind 를 다시 적용해야 합니다. 임시 파일 경로도 `...\Public\Bind\bind.log` 로 바뀌었습니다.
 
 Neat Video v6 매뉴얼(NVRSUG.pdf)의 **기능 구조**(노이즈 프로파일 → 시간 필터 → 공간 필터 → 샤프닝 → 원본 혼합)를 참고해 **독립적으로 구현**했습니다.
 Neat Video의 알고리즘(비공개)을 복제한 것이 아니므로 결과물은 Neat Video와 다릅니다.
@@ -174,7 +174,7 @@ keep = 대역별 정답 디테일 보존율, err1 = 밴드1 잔여 노이즈 비
 이 폴더를 저장소 루트에 올리고 push하면 `.github/workflows/build.yml` 이 `test` → `windows`(Inno Setup .exe) / `macos`(.pkg, 러너 macos-15) / `linux`(.deb) 를 자동 빌드하고,
 `v1.0.0` 같은 태그 push 시 GitHub Release에 첨부합니다. 설치 프로그램에는 플러그인과 `BindProfiler` 가 함께 들어갑니다.
 - 로컬 빌드: `cmake -B build -DOFX_INCLUDE_DIR=<openfx>/include && cmake --build build --config Release` (프로파일러는 ImGui/GLFW를 빌드 때 내려받음, `-DBIND_BUILD_PROFILER=OFF` 로 끌 수 있음). Linux는 `xorg-dev libgl1-mesa-dev` 필요.
-- 코드 서명(선택): 저장소 시크릿 `WIN_CERT_PFX_BASE64`, `WIN_CERT_PASSWORD` / `MACOS_APP_CERT_P12_BASE64`, `MACOS_INSTALLER_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_APP_IDENTITY`, `MACOS_INSTALLER_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`.
+- 버전은 루트 `VERSION` 파일 한 곳에서 관리하고, 릴리스 태그(`vX.Y.Z`)는 이 값과 같아야 합니다. 코드 서명/공증(선택, 시크릿 없으면 건너뜀)과 릴리스 절차: **docs/RELEASE_KO.md**
 - 설치 경로: Windows `C:\Program Files\Common Files\OFX\Plugins\Bind.ofx.bundle` / macOS `/Library/OFX/Plugins/` / Linux `/usr/OFX/Plugins/`.
 
 ## 검증 상태 (정직하게)

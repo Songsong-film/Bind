@@ -1,0 +1,6 @@
+// CMake 가 VERSION 파일 / BIND_PLUGIN_ID 값으로 생성하는 헤더 (직접 수정하지 말 것)
+#pragma once
+#define BIND_PLUGIN_ID "@BIND_PLUGIN_ID@"
+#define BIND_VERSION_STRING "@BIND_VERSION@"
+#define BIND_VERSION_MAJOR @BIND_VERSION_MAJOR@
+#define BIND_VERSION_MINOR @BIND_VERSION_MINOR@

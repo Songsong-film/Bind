@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>Bind.ofx</string>
-  <key>CFBundleIdentifier</key><string>com.example.bind</string>
+  <key>CFBundleIdentifier</key><string>@BIND_PLUGIN_ID@</string>
   <key>CFBundleName</key><string>Bind</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
