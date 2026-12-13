@@ -34,6 +34,7 @@ bool cli_render_metal(const RenderJob& J0, std::string& err, int iters, std::vec
       auto t0 = std::chrono::steady_clock::now(); ok = run_pipeline(*be, J, err);   // 백엔드 finish() 가 완료까지 기다린다
       if (i >= 0) ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
+    if (ok) std::printf("METAL_MEM allocated_by_process_mb=%.0f recommended_working_set_mb=%.0f (프레임 + 출력 + 작업 버퍼)\n", (double)[dev currentAllocatedSize] / 1048576.0, (double)[dev recommendedMaxWorkingSetSize] / 1048576.0);
     if (ok) std::memcpy(J0.dst.data, [dm contents], dbytes);
     be.reset(); bufs.clear();
     return ok;

@@ -5,15 +5,15 @@
 //  - 명령 버퍼 오류를 finish 에서 돌려준다
 #import <Metal/Metal.h>
 #include "nr_api.h"
+#include "nr_bufcache.h"
 #include <map>
 #include <mutex>
 #include "nr_kernels_src.inc"   // static const char kKernelSrc[]
 namespace nr {
 namespace {
 const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish", "k_wien2" };
-constexpr size_t kMaxCached = 4;
 struct DevCache { id<MTLComputePipelineState> pso[K_COUNT]; };
-struct DevPool { std::multimap<size_t, void*> freeB; };
+struct DevPool { FreeList<void*> freeB; };   // 캐시 정책: nr_bufcache.h
 std::mutex gMtx; std::map<void*, DevCache> gCache; std::map<void*, DevPool> gPools;
 std::map<void*, id<MTLBuffer>> gBufs; std::map<void*, size_t> gSize;
 
@@ -48,18 +48,17 @@ public:
   size_t maxAllocBytes() const override { return (size_t)[dev maxBufferLength]; }
   void* alloc(size_t n) override {
     size_t bytes = n * sizeof(float); std::lock_guard<std::mutex> g(gMtx); auto& fl = gPools[devKey].freeB;
-    auto it = fl.lower_bound(bytes);
-    if (it != fl.end() && it->first <= bytes + bytes / 4) { void* p = it->second; fl.erase(it); return p; }
+    void* p = nullptr; if (fl.take(bytes, p)) return p;
+    dropCached(fl);      // 크기가 맞는 캐시가 없으면 먼저 돌려줘 메모리 피크를 줄인다
     id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModePrivate]; if (!b) return nullptr;
-    void* p = (__bridge void*)b; gBufs[p] = b; gSize[p] = bytes; return p;
+    p = (__bridge void*)b; gBufs[p] = b; gSize[p] = bytes; return p;
   }
   // finish 에서 명령 버퍼 완료를 기다린 뒤에만 호출된다
   void release(void* p) override {
     if (!p) return; std::lock_guard<std::mutex> g(gMtx); auto& fl = gPools[devKey].freeB;
-    if (fl.size() >= kMaxCached) { auto it = fl.begin(); gSize.erase(it->second); gBufs.erase(it->second); fl.erase(it); }   // ARC 가 MTLBuffer 해제
-    fl.insert({ gSize[p], p });
+    fl.put(p, gSize[p], [](void* q) { gSize.erase(q); gBufs.erase(q); });   // ARC 가 MTLBuffer 해제
   }
-  void trim() override { std::lock_guard<std::mutex> g(gMtx); auto& fl = gPools[devKey].freeB; for (auto& kv : fl) { gSize.erase(kv.second); gBufs.erase(kv.second); } fl.clear(); }
+  void trim() override { std::lock_guard<std::mutex> g(gMtx); dropCached(gPools[devKey].freeB); }
   bool finish(std::string& err) override {
     [cb commit]; [cb waitUntilCompleted];
     bool good = cb.status != MTLCommandBufferStatusError;
@@ -82,6 +81,7 @@ public:
     [enc endEncoding];
   }
 private:
+  static void dropCached(FreeList<void*>& fl) { fl.clear([](void* q) { gSize.erase(q); gBufs.erase(q); }); }
   id<MTLCommandQueue> q; id<MTLDevice> dev; void* devKey = nullptr; id<MTLCommandBuffer> cb; id<MTLComputePipelineState> pso[K_COUNT];
   NSUInteger tgx[K_COUNT] = {}, tgy[K_COUNT] = {};
 };

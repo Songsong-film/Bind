@@ -16,6 +16,8 @@ bool cli_render_opencl(const RenderJob& J0, std::string& err, int iters, std::ve
   if (devs.empty()) { err = "no OpenCL device (type set by BIND_CL_TYPE: gpu|cpu|all)"; return false; }
   const char* idx = std::getenv("BIND_CL_INDEX"); size_t di = idx ? (size_t)std::atoi(idx) : 0; if (di >= devs.size()) di = 0; cl_device_id dev = devs[di];
   char name[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof name, name, nullptr); std::printf("OPENCL device[%zu/%zu]: %s\n", di, devs.size(), name);
+  { cl_ulong gm = 0, ma = 0; clGetDeviceInfo(dev, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof gm, &gm, nullptr); clGetDeviceInfo(dev, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof ma, &ma, nullptr);
+    std::printf("OPENCL memory: global=%.0f MB, max_single_alloc=%.0f MB (타일 작업 버퍼의 상한)\n", gm / 1048576.0, ma / 1048576.0); }
   cl_int e = 0; cl_context ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e); if (e) { err = "clCreateContext"; return false; }
   cl_command_queue q = clCreateCommandQueue(ctx, dev, 0, &e); if (e) { err = "clCreateCommandQueue"; return false; }
   RenderJob J = J0; std::vector<cl_mem> bufs; bool ok = true;
