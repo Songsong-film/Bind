@@ -1,4 +1,5 @@
-// cli_opencl.cpp - bind_cli 용 OpenCL 실행 도우미. 장치 선택: 환경변수 BIND_CL_INDEX (GPU 장치 번호, 기본 0)
+// cli_opencl.cpp - bind_cli 용 OpenCL 실행 도우미. 장치 선택: 환경변수 BIND_CL_INDEX (장치 번호, 기본 0)
+//  BIND_CL_TYPE=gpu(기본)|cpu|all  : CI 처럼 GPU 가 없는 환경에서 pocl 같은 CPU 구현으로 커널을 검증할 때 cpu/all 사용
 #define CL_TARGET_OPENCL_VERSION 120
 #include "../src/nr_api.h"
 #include <CL/cl.h>
@@ -9,8 +10,10 @@ using namespace nr;
 bool cli_render_opencl(const RenderJob& J0, std::string& err, int iters, std::vector<double>& ms) {
   cl_uint np = 0; clGetPlatformIDs(0, nullptr, &np); if (!np) { err = "no OpenCL platform"; return false; }
   std::vector<cl_platform_id> ps(np); clGetPlatformIDs(np, ps.data(), nullptr); std::vector<cl_device_id> devs;
-  for (auto p : ps) { cl_uint nd = 0; if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) == CL_SUCCESS && nd) { std::vector<cl_device_id> d(nd); clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, d.data(), nullptr); devs.insert(devs.end(), d.begin(), d.end()); } }
-  if (devs.empty()) { err = "no OpenCL GPU device"; return false; }
+  const char* ty = std::getenv("BIND_CL_TYPE"); cl_device_type dtype = CL_DEVICE_TYPE_GPU;
+  if (ty && std::string(ty) == "cpu") dtype = CL_DEVICE_TYPE_CPU; else if (ty && std::string(ty) == "all") dtype = CL_DEVICE_TYPE_ALL;
+  for (auto p : ps) { cl_uint nd = 0; if (clGetDeviceIDs(p, dtype, 0, nullptr, &nd) == CL_SUCCESS && nd) { std::vector<cl_device_id> d(nd); clGetDeviceIDs(p, dtype, nd, d.data(), nullptr); devs.insert(devs.end(), d.begin(), d.end()); } }
+  if (devs.empty()) { err = "no OpenCL device (type set by BIND_CL_TYPE: gpu|cpu|all)"; return false; }
   const char* idx = std::getenv("BIND_CL_INDEX"); size_t di = idx ? (size_t)std::atoi(idx) : 0; if (di >= devs.size()) di = 0; cl_device_id dev = devs[di];
   char name[256] = {}; clGetDeviceInfo(dev, CL_DEVICE_NAME, sizeof name, name, nullptr); std::printf("OPENCL device[%zu/%zu]: %s\n", di, devs.size(), name);
   cl_int e = 0; cl_context ctx = clCreateContext(nullptr, 1, &dev, nullptr, nullptr, &e); if (e) { err = "clCreateContext"; return false; }
