@@ -39,7 +39,10 @@ inline void params_from_settings(const KV& kv, Params& P) {
   { float nl = (float)(1.0 + kv_d(kv, "noiseLevel", 0) / 100.0); nl = std::max(0.2f, nl); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) P.sigma[c][b] *= nl; }   // 노이즈 레벨 미세 조정 (과대 추정 시 낮춰서 디테일 보존)
   P.radius = (int)kv_d(kv, "temporal", 2); P.radius = std::max(0, std::min(kMaxR, P.radius));
   static const int mr[4] = { 0, 8, 16, 32 }; int m = (int)kv_d(kv, "motion", 2); P.motionRange = mr[std::max(0, std::min(3, m))];
-  P.searchR = quality >= 2 ? 2 : 1; P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
+  // 화소별 오프셋 탐색(±searchR): 노이즈 낀 패치 거리의 최소값으로 고르면 센터와 노이즈가 닮은 이웃 표본이 뽑히는 선택 편향이 생겨 노이즈가 덜 평균된다
+  // (실촬영 영상 2종의 홀드아웃 오차와 클립 노이즈 합성 벤치에서 모두 탐색을 줄일수록 좋았다). 움직임은 블록 모션 벡터 후보(자기 + 이웃 블록)로 따라간다. tSearch 로 이전 값(1~2)을 쓸 수 있다.
+  P.searchR = (int)kv_d(kv, "tSearch", 0);
+  P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;

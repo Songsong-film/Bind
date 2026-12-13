@@ -1,7 +1,7 @@
 // bind_cli - Resolve 없이 엔진을 직접 실행하는 도구: 화질 평가, CPU/CUDA/OpenCL 결과 일치 검사, 속도 측정
 // 사용:
 //   bind_cli --frames f0.rimg,f1.rimg,f2.rimg,f3.rimg,f4.rimg --center-index 2 --out out.rimg --backend cuda --iters 5 [--compare cpu]
-//               [--profile auto|none|FILE] [--save-profile FILE] [--roi x,y,w,h] [key=value ...]
+//               [--profile auto|auto-t|none|FILE] [--auto-tune] [--save-profile FILE] [--roi x,y,w,h] [key=value ...]
 // 프레임은 rimg(half RGBA, 위->아래). 변환은 tools/convert.py 참고. 출력의 PROFILE/TIME/COMPARE 줄은 evaluate.py 가 파싱한다.
 #include "../src/nr_api.h"
 #include "../src/nr_settings.h"
@@ -69,12 +69,12 @@ static bool run_backend(const std::string& name, const RenderJob& J, std::string
 }
 
 int main(int argc, char** argv) {
-  std::vector<std::string> framePaths; int ci = -1, iters = 1; std::string out, backend = "cpu", compare, profile = "none", saveProfile; int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; KV kv;
+  std::vector<std::string> framePaths; int ci = -1, iters = 1; std::string out, backend = "cpu", compare, profile = "none", saveProfile; bool autoTuneOn = false; int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; KV kv;
   for (int i = 1; i < argc; ++i) { std::string a = argv[i];
     auto next = [&]() { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
     if (a == "--frames") framePaths = split(next(), ','); else if (a == "--center-index") ci = std::atoi(next().c_str()); else if (a == "--out") out = next();
     else if (a == "--backend") backend = next(); else if (a == "--iters") iters = std::atoi(next().c_str()); else if (a == "--compare") compare = next();
-    else if (a == "--profile") profile = next(); else if (a == "--save-profile") saveProfile = next();
+    else if (a == "--profile") profile = next(); else if (a == "--save-profile") saveProfile = next(); else if (a == "--auto-tune") autoTuneOn = true;
     else if (a == "--roi") { std::vector<std::string> p = split(next(), ','); if (p.size() == 4) { roi[0] = std::atoi(p[0].c_str()); roi[1] = std::atoi(p[1].c_str()); roi[2] = roi[0] + std::atoi(p[2].c_str()); roi[3] = roi[1] + std::atoi(p[3].c_str()); hasRoi = true; } }
     else { size_t e = a.find('='); if (e != std::string::npos) kv[a.substr(0, e)] = a.substr(e + 1); } }
   if (framePaths.empty() || out.empty()) { std::fprintf(stderr, "usage: bind_cli --frames a.rimg,b.rimg,... --center-index N --out out.rimg [--backend cpu|cuda|opencl|metal] [--iters N] [--compare cpu] [--profile auto|none|FILE] [key=value ...]\n"); return 2; }
@@ -83,10 +83,20 @@ int main(int argc, char** argv) {
   std::vector<std::vector<float>> imgs(framePaths.size()); int W = 0, H = 0; std::string err;
   for (size_t i = 0; i < framePaths.size(); ++i) { int w, h; if (!read_rimg(framePaths[i], w, h, imgs[i], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; } if (i == 0) { W = w; H = h; } else if (w != W || h != H) { std::fprintf(stderr, "frame size mismatch\n"); return 3; } }
   if (!kv.count("temporal")) kv["temporal"] = std::to_string(std::min(ci, (int)framePaths.size() - 1 - ci));
-  if (profile == "auto") { float sg[3][kBands], cv[8]; std::vector<int> used; ImgRef c{ imgs[ci].data(), W * 16, 0, 0, W, H };
-    if (!analyze_cpu(c, (int)kv_d(kv, "gamma", 0), sg, cv, err, hasRoi ? roi : nullptr, &used)) { std::fprintf(stderr, "analyze: %s\n", err.c_str()); return 4; }
-    kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8);
-    std::printf("PROFILE blocks=%zu sigmaY_bands%%=%.3f,%.3f,%.3f,%.3f,%.3f curve=%s\n", used.size() / 2, sg[0][0] * 100, sg[0][1] * 100, sg[0][2] * 100, sg[0][3] * 100, sg[0][4] * 100, floats_to_str(cv, 8).c_str());
+  if (profile == "auto" || profile == "auto-t") { float sg[3][kBands], cv[8]; std::vector<int> used; ImgRef c{ imgs[ci].data(), W * 16, 0, 0, W, H };
+    // auto-t: 플러그인의 Quick Auto Profile 처럼 가까운 이웃 프레임(센터에서 가까운 순 최대 4장)과의 차이로 노이즈를 잰다. auto 는 단일 프레임(공간) 추정.
+    std::vector<ImgRef> nbs; ProfileInfo pinfo;
+    if (profile == "auto-t") { std::vector<int> ord; for (int i = 0; i < (int)imgs.size(); ++i) if (i != ci) ord.push_back(i);
+      std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return std::abs(a - ci) < std::abs(b - ci); });
+      for (size_t k = 0; k < ord.size() && k < 4; ++k) nbs.push_back(ImgRef{ imgs[ord[k]].data(), W * 16, 0, 0, W, H }); }
+    if (!analyze_cpu(c, (int)kv_d(kv, "gamma", 0), sg, cv, err, hasRoi ? roi : nullptr, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &pinfo)) { std::fprintf(stderr, "analyze: %s\n", err.c_str()); return 4; }
+    kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); if (pinfo.temporal) kv["profTemporal"] = "1";
+    if (autoTuneOn) {   // 플러그인의 Quick Auto Profile 과 같은 자동 설정 (명령줄에 직접 준 key=value 가 우선)
+      AutoTune at = auto_tune(sg, !nbs.empty()); KV def; def["lumaNR"] = std::to_string(at.lumaNR); def["chromaNR"] = std::to_string(at.chromaNR); def["detail"] = std::to_string(at.detail);
+      for (auto& e : def) if (!kv.count(e.first)) kv[e.first] = e.second;
+      std::printf("AUTOTUNE lumaNR=%.0f chromaNR=%.0f detail=%.0f temporal=%d\n", at.lumaNR, at.chromaNR, at.detail, at.temporal); }
+    std::printf("SIGMA15 %s\n", floats_to_str(&sg[0][0], 15).c_str());   // Y[5] Cb[5] Cr[5] (비율). nr_bench 의 NR_BENCH_SIGMA 에 그대로 쓸 수 있다
+    std::printf("PROFILE blocks=%zu sigmaY_bands%%=%.3f,%.3f,%.3f,%.3f,%.3f curve=%s%s\n", used.size() / 2, sg[0][0] * 100, sg[0][1] * 100, sg[0][2] * 100, sg[0][3] * 100, sg[0][4] * 100, floats_to_str(cv, 8).c_str(), pinfo.temporal ? " temporal=1" : "");
   } else if (profile != "none") { KV p = read_kv(profile); for (auto& e : p) kv[e.first] = e.second; }
   if (!saveProfile.empty()) { KV p; for (const char* k : { "hasProfile", "sigma", "curve" }) if (kv.count(k)) p[k] = kv[k]; write_kv(saveProfile, p); }
   RenderJob J; params_from_settings(kv, J.P); J.nFrames = (int)framePaths.size(); J.centerIdx = ci; J.tileBytes = (size_t)(kv.count("tileMB") ? std::max(64.0, kv_d(kv, "tileMB", 1536)) : 1536.0) << 20;   // tileMB: 플러그인의 Tile Memory 와 같은 값

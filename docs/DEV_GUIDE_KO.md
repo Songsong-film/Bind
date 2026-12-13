@@ -128,3 +128,16 @@ g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_
 - 발견 2: 노이즈 정도 t 가 σ 2.4% 에서 포화해 ISO 800 이상이 모두 최대 강도(85/100)로 처리됐다. 실촬영 σ 는 0.5~15% 에 걸쳐 있어 단일 프레임의 t 척도를 넓혔다(`tDiv` 3 → 5: 9.6% 에서 포화). 디테일 보호는 55-15t → 70-10t.
 - 효과는 "디테일 우선"쪽 이동이다: 평균 −0.2~−0.4 dB 로 노이즈 제거는 약간 줄고 keep1 +0.04. 저ISO 는 둘 다 좋아졌다. 평가 지표 `gain + 20·평균(keep1..3)` 기준으로 계수 조합들의 차이는 0.2 이내의 평탄한 구간이라(`lumaNR` 최대/최소, 색차 계수, `noiseLevel` 도 마찬가지) 그 밖의 계수는 바꾸지 않았다.
 - 한계: NIND 는 정적 장면 단일 프레임이고 이미지 가운데 384x384 크롭(9블록)에서 프로파일을 추정했다. 전체 프레임·동영상·로그 촬영본은 별도 확인이 필요하다. 합성 주름 장면(`single/dark-folds`)이 낮은 σ 구간의 제거량 하한(lumaNR ≥ 43, 색차 ≥ 68)을 정하므로, 이 구간을 더 약하게 하려면 벤치 기준(평균 +9.0 dB)과 함께 다시 정해야 한다.
+
+## 8. 실촬영 동영상으로 시간 필터 평가 (정답 프레임이 없을 때)
+삼각대 정지 장면이 아니면 프레임 평균으로 정답을 만들 수 없다(움직임·밝기 변화가 평균 오차로 섞인다). 대신 두 가지 도구로 **방법끼리의 순위**를 본다. 영상·크롭은 저장소에 넣지 않는다.
+```
+python tools/extract_video_crops.py clip.mov --out /tmp/clip --crop face=x,y,w,h --start 0 --count 114   # ffmpeg → rimg 크롭 + frames.csv(복제 프레임 표시)
+python tools/video_eval.py --dir /tmp/clip --crop face --centers 30,60,90 --cli ./bind_cli [key=value ...] # 홀드아웃(Noise2Noise)
+python tools/make_clip_scene.py ...                                                                     # 광류 정렬 평균 → nr_bench 용 의사 정답 장면(rimg)
+NR_BENCH_IMAGE=scene.rimg NR_BENCH_SIGMA="<bind_cli --profile auto-t 의 SIGMA15 15개>" NR_BENCH_PAN=2.6,0.7 ./nr_bench   # 클립 노이즈 합성 벤치. NR_BENCH_BOX=1 박스적분 이동, NR_BENCH_DUMP=prefix 로 결과 f32 저장
+```
+- `video_eval.py` 는 처리에 쓰지 않은 인접 프레임(홀드아웃)을 광류로 센터에 맞춰 출력과 비교한다. `mse_out` 의 절대 dB 는 홀드아웃 노이즈·정렬 오차가 바닥이라 작게 나오며, 설정끼리 비교에만 쓴다. `keepN`/`ratio` 는 디테일 보존/잔류 노이즈 지표다.
+- `bind_cli` 는 `temporal` 을 주지 않으면 `min(ci, n-1-ci)` 를 쓰므로 센터가 마지막 프레임이면 시간 필터가 꺼진다. `video_eval.py` 는 `temporal=` 을 명시해 넘긴다. `--profile auto-t` 는 플러그인 Quick Auto Profile 과 같은 이웃 프레임 차이 프로파일, `--auto-tune` 은 `auto_tune()` 값을 적용한다.
+- 24p 소스를 29.97 로 내보낸 영상은 5프레임마다 비트 동일한 복제 프레임이 있다(`frames.csv`). 복제 프레임이 평균 이득을 줄이는 영향은 홀드아웃 지표에서 작았다.
+- 화소별 오프셋 탐색(`tSearch`, 기본 0): 노이즈 낀 패치 거리의 최소값으로 오프셋을 고르면 센터와 노이즈가 닮은 이웃 표본이 뽑히는 선택 편향으로 노이즈 평균이 덜 된다(정수 이동 장면에서 정지 대비 이득 -2.1 dB → -1.3 dB). 움직임은 블록 모션 벡터 후보로 따라간다. 이전 동작은 `tSearch=1|2`. 서브픽셀 보상, 블러 가이드 기반 거리/ME 는 실촬영·합성 모두에서 추가 이득이 없어 넣지 않았다.
