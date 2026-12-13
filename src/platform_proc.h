@@ -74,18 +74,20 @@ inline bool launch_process(const std::string& exe, const std::string& arg, std::
 }
 // 프로세스를 실행하고 끝날 때까지 기다린다 (프로파일러를 모달 창처럼 쓰기 위해).
 // Windows: 기다리는 동안 메시지 큐를 확인만 해서(PM_NOREMOVE) 호스트 창이 "응답 없음"으로 바뀌지 않게 한다. 메시지는 처리하지 않으므로 재진입이 없다.
-inline bool run_process_wait(const std::string& exe, const std::string& arg, std::string& err) {
+inline bool run_process_wait(const std::string& exe, const std::string& arg, std::string& err, int* exitCode = nullptr) {
 #if defined(_WIN32)
   std::wstring cmd = L"\"" + widen(exe) + L"\" \"" + widen(arg) + L"\""; STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si); PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
   AllowSetForegroundWindow(ASFW_ANY);
   if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { err = "CreateProcess failed (" + std::to_string(GetLastError()) + ")"; return false; }
   CloseHandle(pi.hThread);
   for (;;) { DWORD r = WaitForSingleObject(pi.hProcess, 100); if (r != WAIT_TIMEOUT) break; MSG msg; PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE); }
+  { DWORD ec = 0; if (GetExitCodeProcess(pi.hProcess, &ec) && exitCode) *exitCode = (int)ec; }
   CloseHandle(pi.hProcess); return true;
 #else
   pid_t pid; char* argv[] = { (char*)exe.c_str(), (char*)arg.c_str(), nullptr };
   int rc = posix_spawn(&pid, exe.c_str(), nullptr, nullptr, argv, environ); if (rc != 0) { err = "posix_spawn failed (" + std::to_string(rc) + ")"; return false; }
   int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  if (exitCode) *exitCode = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
   return true;
 #endif
 }
