@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <sstream>
 using namespace nr;
 
 static float hash2(int x, int y, int s) { unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u + (unsigned)s * 2246822519u; h = (h ^ (h >> 13)) * 1274126177u; return ((h ^ (h >> 16)) & 0xFFFF) / 65535.f; }
@@ -35,17 +36,23 @@ static void sc_folds(float x, float y, float* o, float W, float) {
 }
 // 실사진 장면: NR_BENCH_IMAGE=파일.rimg 를 3x3 평균으로 축소(원래 노이즈를 1/3 로)해 정답으로 쓴다. 실제 질감(천 주름, 어두운 배경)을 담는다.
 static std::vector<float> gImg; static int gIW = 0, gIH = 0, gOX = 0, gOY = 0;
+static std::vector<float> gSrc; static int gSW = 0, gSH = 0, gBoxF = 0;   // NR_BENCH_BOX 용 원본
 static bool load_real(const char* path) {
   std::vector<float> src; int w, h; std::string err; if (!read_rimg(path, w, h, src, err)) { std::printf("NR_BENCH_IMAGE: %s\n", err.c_str()); return false; }
   const char* dsE = std::getenv("NR_BENCH_IMAGE_DS"); const int F = dsE ? std::max(1, std::atoi(dsE)) : 4;
   gIW = w / F; gIH = h / F; gImg.assign((size_t)gIW * gIH * 3, 0.f);
+  if (std::getenv("NR_BENCH_BOX")) {   // 상자 적분 이동: 원본(해상도 F 배)에서 F x F 상자를 정수 원본 화소 위치에 맞춰 평균한다. 이동은 1/F 화소 단위가 되고, 양선형 보간처럼 이웃 프레임만 흐려지는 일이 없다.
+    gBoxF = F; gSrc.assign((size_t)w * h * 3, 0.f); gSW = w; gSH = h;
+    for (size_t i = 0; i < (size_t)w * h; ++i) for (int c = 0; c < 3; ++c) gSrc[i * 3 + c] = src[i * 4 + c]; }
   for (int y = 0; y < gIH; ++y) for (int x = 0; x < gIW; ++x) for (int c = 0; c < 3; ++c) { float a = 0; for (int j = 0; j < F; ++j) for (int k = 0; k < F; ++k) a += src[((size_t)(F * y + j) * w + F * x + k) * 4 + c]; gImg[((size_t)y * gIW + x) * 3 + c] = a / (F * F); }
   std::printf("real image %dx%d -> /%d = %dx%d\n", w, h, F, gIW, gIH);
   const char* o = std::getenv("NR_BENCH_IMAGE_OFS"); if (o) std::sscanf(o, "%d,%d", &gOX, &gOY); else { gOX = std::max(0, (gIW - 640) / 2); gOY = 0; }
   return true;
 }
 static void sc_real(float x, float y, float* o) {
-  x += gOX; y += gOY; x = std::min((float)gIW - 1.001f, std::max(0.f, x)); y = std::min((float)gIH - 1.001f, std::max(0.f, y));
+  x += gOX; y += gOY;
+  if (gBoxF > 0) { const int F = gBoxF; int X0 = (int)std::lround(x * F), Y0 = (int)std::lround(y * F); X0 = std::min(gSW - F, std::max(0, X0)); Y0 = std::min(gSH - F, std::max(0, Y0));
+    for (int c = 0; c < 3; ++c) { float a = 0; for (int j = 0; j < F; ++j) for (int k = 0; k < F; ++k) a += gSrc[((size_t)(Y0 + j) * gSW + X0 + k) * 3 + c]; o[c] = a / (F * F); } return; } x = std::min((float)gIW - 1.001f, std::max(0.f, x)); y = std::min((float)gIH - 1.001f, std::max(0.f, y));
   int xi = (int)x, yi = (int)y; float fx = x - xi, fy = y - yi;
   for (int c = 0; c < 3; ++c) { auto P = [&](int xx, int yy) { return gImg[((size_t)yy * gIW + xx) * 3 + c]; };
     o[c] = (P(xi, yi) * (1 - fx) + P(xi + 1, yi) * fx) * (1 - fy) + (P(xi, yi + 1) * (1 - fx) + P(xi + 1, yi + 1) * fx) * fy; }
@@ -78,12 +85,36 @@ static const Scenario kReal[] = {
   { "real/pan/camera",        3, 1, 1, 5, 0.35f },
 };
 
+// 클립 노이즈 재현: NR_BENCH_SIGMA="Y1..Y5 Cb1..Cb5 Cr1..Cr5"(밴드별 sigma, 비율 단위: 0.026 = 2.6%)를 주면 실촬영 영상에서 잰 프로파일(bind_cli --profile auto-t 의 출력/100)과
+// 같은 스펙트럼의 노이즈(밝기 무관, 프레임마다 독립)를 만든다. NR_BENCH_IMAGE(영상에서 뽑은 장면) 와 함께 쓴다. 만든 노이즈를 같은 분석기로 재면 입력한 값이 나와야 한다.
+static std::vector<float> gClipSigma;
+static float gPanX = 2.6f, gPanY = 0.7f;   // 이동 장면의 프레임당 이동량(px). NR_BENCH_PAN="x,y" 로 바꿔 서브픽셀 영향을 본다
+static const Scenario kClip[] = {
+  { "clip/single",            3, 2, 0, 1, 1.f },
+  { "clip/static",            3, 2, 0, 5, 1.f },
+  { "clip/pan",               3, 2, 1, 5, 1.f },
+  { "clip/pan9",              3, 2, 1, 9, 1.f },
+};
+static void make_band_noise(int W, int H, std::mt19937& g, std::vector<float>& out /* W*H*3 RGB-add */) {
+  std::normal_distribution<float> nd(0.f, 1.f); float gw[kBands]; white_band_gain(gw); const float k1[5] = { 1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16 };
+  std::vector<float> ycc[3]; std::vector<float> cur((size_t)W * H), nxt(cur.size()), tmp(cur.size());
+  for (int c = 0; c < 3; ++c) { ycc[c].assign(cur.size(), 0.f); for (auto& v : cur) v = nd(g);
+    for (int j = 0; j < kBands; ++j) { int st = 1 << j; float sc = gClipSigma[c * kBands + j] / std::max(1e-12f, gw[j]);
+      for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { float a = 0; for (int q = -2; q <= 2; ++q) a += k1[q + 2] * cur[(size_t)y * W + std::min(W - 1, std::max(0, x + q * st))]; tmp[(size_t)y * W + x] = a; }
+      for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { float a = 0; for (int q = -2; q <= 2; ++q) a += k1[q + 2] * tmp[(size_t)std::min(H - 1, std::max(0, y + q * st)) * W + x]; nxt[(size_t)y * W + x] = a; }
+      for (size_t i = 0; i < cur.size(); ++i) ycc[c][i] += (cur[i] - nxt[i]) * sc;
+      cur.swap(nxt); }
+    float s5 = gClipSigma[c * kBands + kBands - 1] / std::max(1e-12f, gw[kBands - 1]); for (size_t i = 0; i < cur.size(); ++i) ycc[c][i] += cur[i] * s5; }
+  out.assign((size_t)W * H * 3, 0.f);
+  for (size_t i = 0; i < (size_t)W * H; ++i) { const float y = ycc[0][i], c1 = ycc[1][i], c2 = ycc[2][i]; const float r = y * 0.57735027f + c1 * 0.70710678f + c2 * 0.40824829f, gg = y * 0.57735027f - c2 * 0.81649658f, b = y * 0.57735027f - c1 * 0.70710678f + c2 * 0.40824829f;   /* nr_ycc2rgb (직교 변환) */ out[i * 3] = r; out[i * 3 + 1] = gg; out[i * 3 + 2] = b; }
+}
+
 static void make_frames(const Scenario& s, int W, int H, std::vector<std::vector<float>>& clean, std::vector<std::vector<float>>& noisy) {
   clean.assign(s.frames, {}); noisy.assign(s.frames, {}); const int c = s.frames / 2;
   for (int t = 0; t < s.frames; ++t) {
     std::vector<float>& f = clean[t]; f.assign((size_t)W * H * 4, 1.f); int dt = t - c;
     for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
-      float sx = (float)x, sy = (float)y; if (s.motion) { sx += 2.6f * dt; sy += 0.7f * dt; }
+      float sx = (float)x, sy = (float)y; if (s.motion) { sx += gPanX * dt; sy += gPanY * dt; }
       float rgb[3];
       if (s.scene == 0) sc_textured(sx, sy, rgb, (float)W, (float)H); else if (s.scene == 1) sc_folds(sx, sy, rgb, (float)W, (float)H); else if (s.scene == 3) sc_real(sx, sy, rgb); else sc_fine(sx, sy, rgb, (float)W, (float)H);
       if (s.motion) { int bx = (int)(0.3f * W) + 6 * dt, by = (int)(0.12f * H); if (x >= bx && x < bx + W / 8 && y >= by && y < by + H / 6) { float v = 0.25f + 0.5f * (((x - bx) / 6 + (y - by) / 6) & 1); rgb[0] = v; rgb[1] = v * 0.8f; rgb[2] = v * 0.6f; } }
@@ -104,6 +135,7 @@ static void make_frames(const Scenario& s, int W, int H, std::vector<std::vector
       }
     }
     noisy[t] = f;
+    if (s.noise == 2) { std::vector<float> an; make_band_noise(W, H, g, an); for (size_t i = 0; i < (size_t)W * H; ++i) for (int ch = 0; ch < 3; ++ch) noisy[t][i * 4 + ch] += s.strength * an[i * 3 + ch]; continue; }
     for (size_t i = 0; i < (size_t)W * H; ++i) { float L = (f[i * 4] + f[i * 4 + 1] + f[i * 4 + 2]) / 3.f; float sg = s.strength * std::sqrt(0.00025f + 0.0028f * std::max(0.f, L));
       for (int ch = 0; ch < 3; ++ch) noisy[t][i * 4 + ch] += sg * nz[i * 3 + ch]; }
   }
@@ -132,7 +164,12 @@ int main(int argc, char** argv) {
   const int M = 40; double sumD = 0, sumK1 = 0, sumK2 = 0, sumK3 = 0, sumE1 = 0, ms = 0, minFoldK1 = 1; int n = 0;
   std::printf("%-26s %7s %7s %6s | %5s %5s %5s | %5s\n", "scenario", "in dB", "out dB", "gain", "keep1", "keep2", "keep3", "err1");
   std::vector<Scenario> scen(std::begin(kScen), std::end(kScen));
-  if (const char* ri = std::getenv("NR_BENCH_IMAGE")) { if (!load_real(ri)) return 1; if (std::getenv("NR_BENCH_REAL_ONLY")) scen.clear(); for (const Scenario& r : kReal) scen.push_back(r); }
+  if (const char* ri = std::getenv("NR_BENCH_IMAGE")) { if (!load_real(ri)) return 1; if (std::getenv("NR_BENCH_REAL_ONLY")) scen.clear(); if (!std::getenv("NR_BENCH_SIGMA")) for (const Scenario& r : kReal) scen.push_back(r); }
+  if (const char* pe = std::getenv("NR_BENCH_PAN")) std::sscanf(pe, "%f,%f", &gPanX, &gPanY);
+  if (const char* se = std::getenv("NR_BENCH_SIGMA")) { std::istringstream is(se); float v; while (is >> v) gClipSigma.push_back(v);
+    if (gClipSigma.size() != 15) { std::printf("NR_BENCH_SIGMA needs 15 values\n"); return 1; }
+    if (!std::getenv("NR_BENCH_IMAGE")) { std::printf("NR_BENCH_SIGMA needs NR_BENCH_IMAGE\n"); return 1; }
+    for (const Scenario& r : kClip) scen.push_back(r); }
   for (const Scenario& s : scen) {
     std::vector<std::vector<float>> clean, noisy; make_frames(s, W, H, clean, noisy); const int c = s.frames / 2;
     float sg[3][kBands], cv[8]; std::string err; ImgRef cen{ noisy[c].data(), W * 16, 0, 0, W, H };
@@ -155,6 +192,9 @@ int main(int argc, char** argv) {
     auto be = make_cpu_backend(); auto t0 = std::chrono::steady_clock::now();
     if (!run_pipeline(*be, J, err)) { std::printf("render failed: %s\n", err.c_str()); return 1; }
     ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (const char* dp = std::getenv("NR_BENCH_DUMP")) { std::string base = std::string(dp) + "_" + std::to_string(&s - &scen[0]);   // 장면별 RGBA float 덤프 (분석용): _out/_clean/_noisy .f32 (W*H*4)
+      auto dump = [&](const char* n, const std::vector<float>& v) { FILE* f = std::fopen((base + "_" + n + ".f32").c_str(), "wb"); if (f) { std::fwrite(v.data(), 4, v.size(), f); std::fclose(f); } };
+      dump("out", out); dump("clean", clean[c]); dump("noisy", noisy[c]); }
     double pi = psnr(noisy[c], clean[c], W, H, M), po = psnr(out, clean[c], W, H, M);
     auto bo = bandsG(out, W, H, 5), bc = bandsG(clean[c], W, H, 5), bn = bandsG(noisy[c], W, H, 5); double keep[5], e1 = 0;
     for (int j = 0; j < (std::getenv("NR_BENCH_DIAG") ? 5 : 3); ++j) { double num = 0, den = 0, eo = 0, ei = 0;
