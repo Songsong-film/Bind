@@ -38,7 +38,7 @@ jobs:
   # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)
   # CUDA 는 CI 에 GPU 가 없어 검증할 수 없다 -> docs/DEV_GUIDE_KO.md 1장 참고(사용자 PC 에서 실행)
   opencl-parity:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04   # 22.04 의 pocl 1.8 은 최신 CPU(EPYC)를 인식하지 못해 'unknown target CPU' 로 실패한다
     steps:
       - uses: actions/checkout@v4
       - name: Install pocl (CPU OpenCL) and headers
