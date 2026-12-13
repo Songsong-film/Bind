@@ -19,6 +19,7 @@
 #include "nr_settings.h"
 #include "rimg.h"
 #include "platform_proc.h"
+#include "bind_config.h"
 #include <map>
 #include <memory>
 #include <algorithm>
@@ -38,7 +39,7 @@
 #endif
 
 static OfxHost* gHost; static OfxPropertySuiteV1* gProp; static OfxImageEffectSuiteV1* gEff; static OfxParameterSuiteV1* gParam; static OfxMessageSuiteV1* gMsg;
-static const char* kPluginId = "com.example.bind";
+static const char* kPluginId = BIND_PLUGIN_ID;   // bind_config.h (CMake 가 생성)
 static void anchorFn() {}
 // 로그 파일: Windows C:\\Users\\Public\\Bind\\bind.log, macOS/Linux /tmp/Bind-<uid>/bind.log (GUI 실행에서는 stderr 가 보이지 않으므로 파일에 남긴다)
 static void nr_log(const std::string& msg) {
@@ -238,11 +239,11 @@ static OfxStatus render(Inst* i, OfxPropertySetHandle in) {
     if (!be && !cuda && !ocl && !mtl) be = nr::make_cpu_backend();     // 호스트 메모리 -> CPU 폴백
     bool oom = false;
     if (be) {
-      static std::atomic<bool> logged(false); if (!logged.exchange(true)) nr_log(std::string("backend: ") + be->name());
+      static std::atomic<bool> logged(false); if (!logged.exchange(true)) nr_log(std::string("backend: ") + be->name() + " (host GPU mode: cuda=" + std::to_string(cuda) + " opencl=" + std::to_string(ocl) + " metal=" + std::to_string(mtl) + ")");
       auto t0 = std::chrono::steady_clock::now(); ok = nr::run_pipeline(*be, J, err, &oom);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();   // CUDA 스트림이 있으면 제출 시간만(완료를 기다리지 않음)
       static std::atomic<int> count(0); if (!ok || (count.fetch_add(1) % 30) == 0) { char b[240]; std::snprintf(b, sizeof b, "render %dx%d scale=%.2f frames=%d backend=%s %.1f ms %s", J.rx2 - J.rx1, J.ry2 - J.ry1, scale, J.nFrames, be->name(), ms, ok ? "ok" : "FAILED"); nr_log(b); }
-    } else { err = "no backend available for this host GPU mode (cuda=" + std::to_string(cuda) + " opencl=" + std::to_string(ocl) + " metal=" + std::to_string(mtl) + ")"; }
+    } else { err = (err.empty() ? std::string() : err + "; ") + "no backend available for this host GPU mode (cuda=" + std::to_string(cuda) + " opencl=" + std::to_string(ocl) + " metal=" + std::to_string(mtl) + ")"; }
     const bool gpu = cuda || ocl || mtl;
     if (ok) st = kOfxStatOK;
     else { nr_log("error: " + err); if (gpu) st = oom ? kOfxStatGPUOutOfMemory : kOfxStatGPURenderFailed; }   // GPU 실패는 호스트가 재시도/CPU 폴백할 수 있게 알린다
@@ -320,11 +321,14 @@ static OfxStatus openProfiler(Inst* i, double t) {
   nr::write_kv(dir + "/settings.txt", kv);
   nr::KV meta; meta["crop"] = std::to_string(cx0) + " " + std::to_string(cy0) + " " + std::to_string(cw) + " " + std::to_string(ch); meta["offsets"] = offs; nr::write_kv(dir + "/session.txt", meta);
   // 프로파일러 창이 닫힐 때까지 기다린 뒤(모달), Apply 로 닫혔으면 결과를 바로 파라미터에 넣는다. Cancel/창 닫기는 아무것도 바꾸지 않는다.
-  nr_log("profiler: opened, waiting");
-  if (!nr::run_process_wait(exe, dir, err)) { notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
+  nr_log("profiler: starting " + exe + " session=" + dir + " frame=" + std::to_string(W) + "x" + std::to_string(H) + " neighbour offsets=[" + offs + "]");
+  auto tp = std::chrono::steady_clock::now(); int code = -99;
+  if (!nr::run_process_wait(exe, dir, err, &code)) { nr_log("profiler: start failed: " + err); notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
   nr::KV res = nr::read_kv(dir + "/result.txt");
+  { char b[320]; std::snprintf(b, sizeof b, "profiler: closed after %.1f s, exit code %d%s, result.txt %s applied=%s", std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count(), code,
+      code == 3 ? " (cannot read session files)" : code == 4 ? " (GLFW init failed)" : code == 5 ? " (window creation failed / OpenGL unavailable)" : "", res.empty() ? "missing" : "found", res.count("applied") ? res["applied"].c_str() : "-"); nr_log(b); }
   if (!res.empty() && res["applied"] == "1") { nr_log("profiler: applied"); return importProfile(i, true); }
-  nr_log("profiler: cancelled");
+  nr_log("profiler: cancelled (no changes)");
   return kOfxStatOK;
 }
 static OfxStatus importProfile(Inst* i, bool quiet) {
@@ -338,6 +342,7 @@ static OfxStatus importProfile(Inst* i, bool quiet) {
   std::vector<float> sg = nr::kv_floats(kv, "sigma"), cv = nr::kv_floats(kv, "curve");
   if (nr::kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15 && cv.size() == 8) { float s[3][nr::kBands]; for (int q = 0; q < 15; ++q) s[q / nr::kBands][q % nr::kBands] = sg[q]; store_profile(i, s, cv.data(), nr::kv_d(kv, "profTemporal", 0) > 0.5); }
   else setI(i, "hasProfile", 0);
+  nr_log(std::string("profile imported: hasProfile=") + (nr::kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15 && cv.size() == 8 ? "1" : "0") + " luma=" + std::to_string((int)nr::kv_d(kv, "lumaNR", 0)) + "% chroma=" + std::to_string((int)nr::kv_d(kv, "chromaNR", 0)) + "% temporal=" + std::to_string((int)nr::kv_d(kv, "temporal", 0)));
   return kOfxStatOK;
 }
 static OfxStatus instanceChanged(Inst* i, OfxPropertySetHandle in) {
@@ -360,6 +365,19 @@ static OfxStatus mainEntry(const char* action, const void* handle, OfxPropertySe
       gEff = (OfxImageEffectSuiteV1*)gHost->fetchSuite(gHost->host, kOfxImageEffectSuite, 1);
       gParam = (OfxParameterSuiteV1*)gHost->fetchSuite(gHost->host, kOfxParameterSuite, 1);
       gMsg = (OfxMessageSuiteV1*)gHost->fetchSuite(gHost->host, kOfxMessageSuite, 1);
+      { char* hn = nullptr; char* hv = nullptr;
+        if (gProp && gHost && gHost->host) { gProp->propGetString(gHost->host, kOfxPropName, 0, &hn); gProp->propGetString(gHost->host, kOfxPropVersionLabel, 0, &hv); }
+        nr_log(std::string("load: ") + kPluginId + " host=" + (hn ? hn : "?") + " " + (hv ? hv : "") + " module=" + nr::module_dir((const void*)&anchorFn) + " built-backends:"
+#ifdef NR_HAVE_CUDA
+          " cuda"
+#endif
+#ifdef NR_HAVE_OPENCL
+          " opencl"
+#endif
+#ifdef NR_HAVE_METAL
+          " metal"
+#endif
+          " cpu" + std::string(gMsg ? "" : " (no message suite)") + std::string((gProp && gEff && gParam) ? "" : " MISSING HOST SUITE")); }
       return (gProp && gEff && gParam) ? kOfxStatOK : kOfxStatErrMissingHostFeature;
     }
     if (!std::strcmp(action, kOfxActionDescribe)) return describe(eff);
@@ -374,6 +392,6 @@ static OfxStatus mainEntry(const char* action, const void* handle, OfxPropertySe
   return kOfxStatReplyDefault;
 }
 static void setHost(OfxHost* h) { gHost = h; }
-static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, 1, 0, setHost, mainEntry };
+static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, BIND_VERSION_MAJOR, BIND_VERSION_MINOR, setHost, mainEntry };
 NR_EXPORT int OfxGetNumberOfPlugins(void) { return 1; }
 NR_EXPORT OfxPlugin* OfxGetPlugin(int n) { return n == 0 ? &gPlugin : nullptr; }

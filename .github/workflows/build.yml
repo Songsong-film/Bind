@@ -14,9 +14,27 @@ concurrency:
 
 env:
   OPENFX_REPO: AcademySoftwareFoundation/openfx
-  OPENFX_REF: main          # 재현 가능한 빌드를 원하면 특정 태그/커밋으로 고정
+  OPENFX_REF: OFX_Release_1.5.1   # 재현 가능한 빌드를 위해 릴리스 태그로 고정. 올릴 때는 이 값만 바꾸고 CI 통과를 확인할 것
 
 jobs:
+  # ------------------------------------------------------------------ 버전: 저장소 루트의 VERSION 파일이 유일한 기준. 태그 v* 로 릴리스할 때는 태그와 VERSION 이 같아야 한다
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          V="$(tr -d '[:space:]' < VERSION)"
+          [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION 파일 형식이 MAJOR.MINOR.PATCH 가 아닙니다: '$V'"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            T="${GITHUB_REF#refs/tags/v}"
+            [ "$T" = "$V" ] || { echo "::error::태그(v$T)와 VERSION 파일($V)이 다릅니다. VERSION 을 먼저 올려 커밋한 뒤 태그를 만드세요."; exit 1; }
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Bind version: $V" >> "$GITHUB_STEP_SUMMARY"
+
   # ------------------------------------------------------------------ 알고리즘 회귀 테스트 (CPU, 몇 초)
   test:
     runs-on: ubuntu-22.04
@@ -67,7 +85,7 @@ jobs:
 
   # ------------------------------------------------------------------ Windows: CUDA + OpenCL, Inno Setup 설치 프로그램
   windows:
-    needs: test
+    needs: [test, version]
     runs-on: windows-2022
     env:
       WIN_CERT_PFX_BASE64: ${{ secrets.WIN_CERT_PFX_BASE64 }}
@@ -79,12 +97,6 @@ jobs:
           repository: ${{ env.OPENFX_REPO }}
           ref: ${{ env.OPENFX_REF }}
           path: openfx
-      - name: Version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Install CUDA Toolkit
         uses: Jimver/cuda-toolkit@v0.2.19
         with:
@@ -99,30 +111,47 @@ jobs:
           # PowerShell은 따옴표 없는 -DX=0.0.1 을 점(.)에서 쪼개므로 모든 -D 인자를 따옴표로 감싼다
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
             "-DOFX_INCLUDE_DIR=$env:GITHUB_WORKSPACE/openfx/include" `
-            "-DBIND_VERSION=${{ steps.ver.outputs.version }}" `
+            "-DBIND_VERSION=${{ needs.version.outputs.version }}" `
             "-DBIND_REQUIRE_BACKENDS=ON" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler"
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: Signing status
+        shell: bash
+        run: |
+          if [ -n "$WIN_CERT_PFX_BASE64" ]; then echo "Windows code signing: ENABLED" >> "$GITHUB_STEP_SUMMARY"
+          else echo "::notice::WIN_CERT_PFX_BASE64 시크릿이 없어 Windows 코드 서명을 건너뜁니다 (서명되지 않은 설치 프로그램이 만들어집니다)"; echo "Windows code signing: skipped (no secrets)" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Sign plugin (optional)
         if: env.WIN_CERT_PFX_BASE64 != ''
         shell: pwsh
         run: |
-          [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_BASE64))
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:WIN_CERT_PFX_BASE64))
           $st = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
-          & $st sign /f cert.pfx /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "build\Bind.ofx.bundle\Contents\Win64\Bind.ofx"
+          foreach ($f in "build\Bind.ofx.bundle\Contents\Win64\Bind.ofx", "build\Bind.ofx.bundle\Contents\Win64\BindProfiler.exe") {
+            & $st sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $f
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed: $f" }
+          }
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.ver.outputs.version }} installer\windows\Bind.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ needs.version.outputs.version }} installer\windows\Bind.iss
       - name: Sign installer (optional)
         if: env.WIN_CERT_PFX_BASE64 != ''
         shell: pwsh
         run: |
           $st = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
-          Get-ChildItem dist\*.exe | ForEach-Object { & $st sign /f cert.pfx /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName }
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            & $st sign /f "$env:RUNNER_TEMP\cert.pfx" /p $env:WIN_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed: $($_.Name)" }
+            & $st verify /pa $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed: $($_.Name)" }
+          }
+      - name: Remove certificate
+        if: always()
+        shell: pwsh
+        run: Remove-Item "$env:RUNNER_TEMP\cert.pfx" -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: Bind-windows
@@ -130,7 +159,7 @@ jobs:
 
   # ------------------------------------------------------------------ macOS: Metal (universal), .pkg 설치 프로그램
   macos:
-    needs: test
+    needs: [test, version]
     runs-on: macos-15   # macos-14 이미지는 2026-11-02 종료
     env:
       MACOS_APP_CERT_P12_BASE64: ${{ secrets.MACOS_APP_CERT_P12_BASE64 }}
@@ -148,16 +177,11 @@ jobs:
           repository: ${{ env.OPENFX_REPO }}
           ref: ${{ env.OPENFX_REF }}
           path: openfx
-      - name: Version
-        id: ver
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ steps.ver.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
+            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ needs.version.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
       - name: Build
         run: cmake --build build --parallel
       # Metal 커널은 앱 실행 시 newLibraryWithSource 로 컴파일되므로, 위 빌드 성공만으로는 MSL 오류를 알 수 없다.
@@ -171,6 +195,10 @@ jobs:
           { printf '#include <metal_stdlib>\nusing namespace metal;\n'; cat src/nr_kargs.h; printf '\n'; cat src/nr_kernels.h; } > "$RUNNER_TEMP/nr_kernels.metal"
           xcrun -sdk macosx metal -Wall -c "$RUNNER_TEMP/nr_kernels.metal" -o "$RUNNER_TEMP/nr_kernels.air"
           echo "Metal kernels compiled OK"
+      - name: Signing status
+        run: |
+          if [ -n "$MACOS_APP_CERT_P12_BASE64" ]; then echo "macOS signing: ENABLED (notarization: $([ -n "$APPLE_ID" ] && echo yes || echo no))" >> "$GITHUB_STEP_SUMMARY"
+          else echo "::notice::MACOS_APP_CERT_P12_BASE64 시크릿이 없어 macOS 서명/공증을 건너뜁니다 (서명되지 않은 .pkg 가 만들어집니다)"; echo "macOS signing: skipped (no secrets)" >> "$GITHUB_STEP_SUMMARY"; fi
       - name: Import signing certificates (optional)
         if: env.MACOS_APP_CERT_P12_BASE64 != ''
         run: |
@@ -185,7 +213,12 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC"
           security list-keychains -d user -s "$KC" login.keychain-db
       - name: Package (.pkg, signed + notarized when secrets are set)
-        run: bash packaging/macos/build_pkg.sh "${{ steps.ver.outputs.version }}"
+        run: bash packaging/macos/build_pkg.sh "${{ needs.version.outputs.version }}"
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/app.p12" "$RUNNER_TEMP/inst.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: Bind-macos
@@ -193,7 +226,7 @@ jobs:
 
   # ------------------------------------------------------------------ Linux: CUDA + OpenCL, .deb 설치 프로그램
   linux:
-    needs: test
+    needs: [test, version]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -202,11 +235,6 @@ jobs:
           repository: ${{ env.OPENFX_REPO }}
           ref: ${{ env.OPENFX_REF }}
           path: openfx
-      - name: Version
-        id: ver
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
-          echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Install OpenCL headers/loader and X11/OpenGL dev packages (profiler window)
         run: sudo apt-get update && sudo apt-get install -y ocl-icd-opencl-dev opencl-headers xorg-dev libgl1-mesa-dev
       - name: Install CUDA Toolkit
@@ -217,11 +245,11 @@ jobs:
       - name: Configure
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ steps.ver.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
+            -DOFX_INCLUDE_DIR="$GITHUB_WORKSPACE/openfx/include" -DBIND_VERSION=${{ needs.version.outputs.version }} -DBIND_REQUIRE_BACKENDS=ON
       - name: Build
         run: cmake --build build --parallel
       - name: Package (.deb)
-        run: bash packaging/linux/build_deb.sh "${{ steps.ver.outputs.version }}"
+        run: bash packaging/linux/build_deb.sh "${{ needs.version.outputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: Bind-linux
