@@ -31,6 +31,8 @@ jobs:
           ./nr_test 640 360
           ./profiler_test
           ./nr_folds_test
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_mem_test tests/nr_mem_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_mem_test
           ./nr_quality 960 540
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_bench tests/nr_bench.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           NR_BENCH_CHECK=1 ./nr_bench

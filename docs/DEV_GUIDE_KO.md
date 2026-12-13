@@ -36,6 +36,9 @@ bind_cli.exe --frames f0.rimg,f1.rimg,f2.rimg,f3.rimg,f4.rimg --center-index 2 -
 - Metal (macOS): `--backend metal` (여러 GPU면 `BIND_MTL_INDEX=1`). 예: `./bind_cli ... --backend metal --compare cpu --iters 5`
 - 오류가 나면 메시지(예: `OpenCL build failed: ...` 컴파일러 로그)를 그대로 전달.
 
+**8K 성능·메모리 측정**: 위 `TIME` 줄 외에 `PLAN`(타일 계획, 장치 메모리 추정), `MEM`/`CUDA_MEM`/`METAL_MEM`(메모리 사용량) 줄이 나오고, `tileMB=1024` 처럼 플러그인의 Tile Memory 를 지정할 수 있다. 8K 측정 절차와 CPU 기준값은 [PERF_8K_KO.md](PERF_8K_KO.md) 참고.
+`COMPARE` 판정: 모든 값의 차이가 2e-3 미만이면 OK. 큰 이미지에서는 부동소수 반올림으로 고립된 픽셀 몇 개가 어긋날 수 있어서, 2e-3 이상인 값이 전체의 0.001% 이하이고 최대 0.05 미만이면 OK 로 본다(`outliers=` 출력).
+
 ### CI 자동 검증과 CUDA 수동 검증
 - **OpenCL**: GitHub Actions 의 `opencl-parity` 잡이 pocl(CPU 기반 OpenCL 구현)로 `bind_cli --backend opencl --compare cpu` 를 매번 실행한다(영상 5프레임 + 정지 1프레임). 커널 로직 오류는 여기서 잡힌다. 실제 GPU 드라이버 차이(부동소수 정밀도 등)는 위 방법으로 사용자 PC 에서 따로 확인해야 한다. GPU 가 없는 PC 에서 CPU 구현으로 돌리려면 `BIND_CL_TYPE=cpu`(또는 `all`).
 - **CUDA**: CI 에 NVIDIA GPU 가 없어 자동 검증이 불가능하다. NVIDIA GPU PC 에서 다음을 한 번 실행해 결과(`COMPARE`, `TIME` 줄)를 보내 달라.

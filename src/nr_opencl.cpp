@@ -4,6 +4,7 @@
 //  - 모든 API 오류를 기록해 finish 에서 돌려준다 (예전에는 무시되어 깨진 결과가 성공으로 보고될 수 있었다)
 #define CL_TARGET_OPENCL_VERSION 120
 #include "nr_api.h"
+#include "nr_bufcache.h"
 #include <CL/cl.h>
 #include <mutex>
 #include <map>
@@ -12,10 +13,9 @@
 namespace nr {
 namespace {
 const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish", "k_wien2" };
-constexpr size_t kMaxCached = 4;
 std::mutex gMtx;
 std::map<std::pair<cl_context, cl_device_id>, cl_program> gProgs;
-std::map<cl_context, std::multimap<size_t, cl_mem>> gFree; std::map<cl_mem, size_t> gSize;
+std::map<cl_context, FreeList<cl_mem>> gFree; std::map<cl_mem, size_t> gSize;   // 캐시 정책: nr_bufcache.h
 
 class OclBackend : public Backend {
 public:
@@ -51,19 +51,19 @@ public:
   size_t maxAllocBytes() const override { return (size_t)maxAlloc; }
   void* alloc(size_t n) override {
     size_t bytes = n * sizeof(float); std::lock_guard<std::mutex> g(gMtx);
-    auto& fl = gFree[ctx]; auto it = fl.lower_bound(bytes);
-    if (it != fl.end() && it->first <= bytes + bytes / 4) { cl_mem m = it->second; fl.erase(it); return m; }
-    cl_int e = 0; cl_mem m = clCreateBuffer(ctx, CL_MEM_READ_WRITE, bytes, nullptr, &e);
+    auto& fl = gFree[ctx]; cl_mem m = nullptr;
+    if (fl.take(bytes, m)) return m;
+    dropCached(fl);      // 크기가 맞는 캐시가 없으면 먼저 돌려줘 VRAM 피크를 줄인다
+    cl_int e = 0; m = clCreateBuffer(ctx, CL_MEM_READ_WRITE, bytes, nullptr, &e);
     if (e != CL_SUCCESS) return nullptr;
     gSize[m] = bytes; return m;
   }
   // finish 에서 clFinish 로 작업이 끝난 뒤에만 호출되므로 바로 재사용해도 안전하다
   void release(void* p) override {
     if (!p) return; std::lock_guard<std::mutex> g(gMtx); auto& fl = gFree[ctx];
-    if (fl.size() >= kMaxCached) { auto it = fl.begin(); gSize.erase(it->second); clReleaseMemObject(it->second); fl.erase(it); }
-    fl.insert({ gSize[(cl_mem)p], (cl_mem)p });
+    fl.put((cl_mem)p, gSize[(cl_mem)p], [](cl_mem m) { gSize.erase(m); clReleaseMemObject(m); });
   }
-  void trim() override { clFinish(q); std::lock_guard<std::mutex> g(gMtx); auto& fl = gFree[ctx]; for (auto& kv : fl) { gSize.erase(kv.second); clReleaseMemObject(kv.second); } fl.clear(); }
+  void trim() override { clFinish(q); std::lock_guard<std::mutex> g(gMtx); dropCached(gFree[ctx]); }
   bool finish(std::string& err) override {
     cl_int e = clFinish(q); if (e != CL_SUCCESS && firstErr == CL_SUCCESS) firstErr = e;
     if (firstErr != CL_SUCCESS) { err = "OpenCL error " + std::to_string(firstErr) + (firstKernel >= 0 ? std::string(" in ") + kNames[firstKernel] : std::string()); return false; }
@@ -80,6 +80,7 @@ public:
     if (e != CL_SUCCESS && firstErr == CL_SUCCESS) { firstErr = e; firstKernel = kid; }
   }
 private:
+  static void dropCached(FreeList<cl_mem>& fl) { fl.clear([](cl_mem m) { gSize.erase(m); clReleaseMemObject(m); }); }
   cl_command_queue q; cl_context ctx = nullptr; cl_device_id dev = nullptr; cl_ulong maxAlloc = 0; cl_kernel k[K_COUNT] = {};
   size_t lx[K_COUNT] = {}, ly[K_COUNT] = {}; cl_int firstErr = CL_SUCCESS; int firstKernel = -1;
 };

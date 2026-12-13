@@ -6,6 +6,19 @@
 #include <memory>
 #include <vector>
 namespace nr {
+// run_pipeline 이 실제로 쓴 작업 메모리 계획 (측정·로그용. RenderJob::planOut 을 지정하면 채워진다)
+struct TilePlanInfo {
+  int nFrames = 0;             // 입력 프레임 수 (센터 포함)
+  int planes = 0;              // 타일 픽셀당 float 평면 수 (프레임 3장/개 + 작업 평면)
+  int halo = 0;                // 타일 가장자리 여유(px)
+  int coreW = 0, coreH = 0;    // 타일이 출력하는 영역(px)
+  int tilesX = 0, tilesY = 0;  // 타일 개수
+  size_t arenaBytes = 0;       // 작업 버퍼(arena) 크기 = 장치에 추가로 필요한 메모리 (입력/출력 이미지는 별도)
+  size_t budgetBytes = 0;      // 적용된 타일 메모리 예산 (할당에 실패하면 줄어든다)
+  int allocAttempts = 0;       // 작업 버퍼 할당 시도 횟수 (1 = 한 번에 성공)
+  double overlap = 1.0;        // 헤일로까지 포함해 처리한 픽셀 수 / 출력 픽셀 수 (1.0 이 이상적, 클수록 중복 계산)
+};
+
 struct RenderJob {
   ImgRef frames[kMaxFrames];   // data==nullptr 이면 해당 프레임 없음
   int nFrames = 0, centerIdx = 0;
@@ -13,6 +26,7 @@ struct RenderJob {
   int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;   // 렌더 윈도우 (이미지 좌표)
   Params P;
   size_t tileBytes = (size_t)1536 << 20;     // 타일당 작업 메모리 상한
+  TilePlanInfo* planOut = nullptr;           // 지정하면 렌더가 쓴 타일 계획을 돌려준다
 };
 
 // 연산 백엔드. 모든 백엔드가 nr_kernels.h 의 동일한 커널을 실행한다.
