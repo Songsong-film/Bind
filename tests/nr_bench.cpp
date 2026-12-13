@@ -125,7 +125,10 @@ static double psnr(const std::vector<float>& a, const std::vector<float>& b, int
 
 int main(int argc, char** argv) {
   int W = 640, H = 360, ai = 1; if (argc > 2 && std::isdigit((unsigned char)argv[1][0])) { W = std::atoi(argv[1]); H = std::atoi(argv[2]); ai = 3; }
-  KV user; for (int i = ai; i < argc; ++i) { std::string a = argv[i]; size_t e = a.find('='); if (e != std::string::npos) user[a.substr(0, e)] = a.substr(e + 1); }
+  KV user; AutoTuneCoef coef;   // at.이름=값 : auto_tune 계수 덮어쓰기 (예: at.sRef=0.004 at.lumaStill0=50)
+  for (int i = ai; i < argc; ++i) { std::string a = argv[i]; size_t e = a.find('=');
+    if (e != std::string::npos && a.compare(0, 3, "at.") == 0) { if (!set_auto_tune_coef(coef, a.substr(3, e - 3), std::atof(a.c_str() + e + 1))) { std::printf("unknown coef %s\n", a.c_str()); return 2; } }
+    else if (e != std::string::npos) user[a.substr(0, e)] = a.substr(e + 1); }
   const int M = 40; double sumD = 0, sumK1 = 0, sumK2 = 0, sumK3 = 0, sumE1 = 0, ms = 0, minFoldK1 = 1; int n = 0;
   std::printf("%-26s %7s %7s %6s | %5s %5s %5s | %5s\n", "scenario", "in dB", "out dB", "gain", "keep1", "keep2", "keep3", "err1");
   std::vector<Scenario> scen(std::begin(kScen), std::end(kScen));
@@ -142,7 +145,8 @@ int main(int argc, char** argv) {
       if (s.scene == 3) { float rs[3][kBands], rc[8]; std::string e2; ImgRef cr{ clean[c].data(), W * 16, 0, 0, W, H }; if (analyze_cpu(cr, 0, rs, rc, e2)) { std::printf("   reference's own noise (spatial est) Y:"); for (int b = 0; b < kBands; ++b) std::printf(" %.4f", rs[0][b] * 100); std::printf("\n"); } }
       for (int ch = 0; ch < 3; ++ch) { std::printf("   ch%d est:", ch); for (int b = 0; b < kBands; ++b) std::printf(" %.4f", sg[ch][b] * 100); std::printf("   true(noise-only):"); for (int b = 0; b < kBands; ++b) std::printf(" %.4f", tsg[ch][b] * 100); std::printf("\n"); }
     }
-    AutoTune at = auto_tune(sg, !nbs.empty());
+    AutoTune at = auto_tune(sg, !nbs.empty(), coef);
+    if (std::getenv("NR_BENCH_DIAG")) std::printf("   auto_tune: lumaNR %.0f chromaNR %.0f detail %.0f temporal %d\n", at.lumaNR, at.chromaNR, at.detail, at.temporal);
     KV kv; kv["temporal"] = std::to_string(std::min(at.temporal, c)); kv["lumaNR"] = std::to_string(at.lumaNR); kv["chromaNR"] = std::to_string(at.chromaNR); kv["detail"] = std::to_string(at.detail); kv["hasProfile"] = "1"; kv["profTemporal"] = pinfo.temporal ? "1" : "0"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8);
     for (auto& p : user) kv[p.first] = p.second;
     RenderJob J; params_from_settings(kv, J.P); J.nFrames = s.frames; J.centerIdx = c;
