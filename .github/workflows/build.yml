@@ -35,6 +35,34 @@ jobs:
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_bench tests/nr_bench.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           NR_BENCH_CHECK=1 ./nr_bench
 
+  # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)
+  # CUDA 는 CI 에 GPU 가 없어 검증할 수 없다 -> docs/DEV_GUIDE_KO.md 1장 참고(사용자 PC 에서 실행)
+  opencl-parity:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pocl (CPU OpenCL) and headers
+        run: sudo apt-get update && sudo apt-get install -y pocl-opencl-icd ocl-icd-opencl-dev opencl-headers
+      - name: Build bind_cli (OpenCL + CPU only)
+        run: |
+          mkdir -p gen
+          cmake -DIN1=src/nr_kargs.h -DIN2=src/nr_kernels.h -DOUT=gen/nr_kernels_src.inc -P cmake/embed_kernels.cmake
+          g++ -O2 -std=c++17 -pthread -DNR_HAVE_OPENCL -Isrc -Igen -o bind_cli \
+            tools/bind_cli.cpp tools/cli_opencl.cpp src/nr_opencl.cpp src/nr_cpu.cpp src/nr_pipeline.cpp -lOpenCL
+      - name: Generate synthetic frames
+        run: |
+          python3 -m pip install numpy
+          python3 tools/make_parity_frames.py frames
+      - name: Compare OpenCL (pocl) vs CPU
+        env:
+          BIND_CL_TYPE: cpu
+        run: |
+          F=frames/f0.rimg,frames/f1.rimg,frames/f2.rimg,frames/f3.rimg,frames/f4.rimg
+          # 기본 설정과, 시간 필터 없는 단일 프레임(정지 이미지 경로)을 모두 검사한다. 불일치면 bind_cli 가 종료 코드 7 로 실패한다.
+          ./bind_cli --frames $F --center-index 2 --out out_video.rimg --backend opencl --compare cpu --profile auto quality=1 | tee parity.log
+          ./bind_cli --frames frames/f2.rimg --center-index 0 --out out_still.rimg --backend opencl --compare cpu --profile auto quality=1 | tee -a parity.log
+          test "$(grep -c 'COMPARE opencl vs cpu.* OK' parity.log)" = 2
+
   # ------------------------------------------------------------------ Windows: CUDA + OpenCL, Inno Setup 설치 프로그램
   windows:
     needs: test
