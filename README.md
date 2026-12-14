@@ -1,5 +1,7 @@
 # Bind — DaVinci Resolve OpenFX 노이즈 리덕션 (v1.1.0)
 
+> 🤖 이 프로젝트는 Anthropic의 AI인 **Claude**(Claude Code)를 이용해 제작했습니다.
+
 > 이전 이름: ReImage. v1.0.0 에서 이름을 **Bind** 로 바꿨습니다. 플러그인 ID(`com.bindofx.bind`)와 설치 폴더(`Bind.ofx.bundle`)가 바뀌어 Resolve 가 새 플러그인으로 인식하므로, 기존 ReImage 설치를 지우고 클립에 Bind 를 다시 적용해야 합니다. 임시 파일 경로도 `...\Public\Bind\bind.log` 로 바뀌었습니다.
 
 Neat Video v6 매뉴얼(NVRSUG.pdf)의 **기능 구조**(노이즈 프로파일 → 시간 필터 → 공간 필터 → 샤프닝 → 원본 혼합)를 참고해 **독립적으로 구현**했습니다.
