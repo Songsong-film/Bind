@@ -54,7 +54,7 @@ static void test_render_memory(int W, int H) {
     J.rx1 = 0; J.ry1 = 0; J.rx2 = W; J.ry2 = H; J.dst = ImgRef{ out.data(), W * 16, 0, 0, W, H };
     std::string err; bool ok = run_pipeline(*be, J, err); CHECK(ok, "render t=%d: %s", t, err.c_str());
     // 타일 계획 검사
-    CHECK(plan.nFrames == 2 * t + 1 && plan.planes == 3 * (2 * t + 1) + 22, "planes=%d frames=%d", plan.planes, plan.nFrames);
+    CHECK(plan.nFrames == 2 * t + 1 && plan.planes == 4 * (2 * t + 1) + 22, "planes=%d frames=%d", plan.planes, plan.nFrames);
     CHECK(plan.coreW * plan.tilesX >= W && plan.coreH * plan.tilesY >= H, "타일이 출력을 덮어야 함 %dx%d x %dx%d", plan.coreW, plan.coreH, plan.tilesX, plan.tilesY);
     CHECK(plan.arenaBytes <= J.tileBytes && plan.allocAttempts == 1 && plan.overlap >= 1.0, "arena=%zu attempts=%d overlap=%.2f", plan.arenaBytes, plan.allocAttempts, plan.overlap);
     maxArenaMB = std::max<long>(maxArenaMB, (long)(plan.arenaBytes >> 20)); rssLast = rss_mb();

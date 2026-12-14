@@ -33,6 +33,7 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define I_ROWS 26
 #define I_STAT 27
 #define I_REPEAT 28
+#define I_TGD 29     /* temporal guide planes (blurred luma, 1 plane per frame, centre first), 0 = off */
 #define I_SRC_C 32   /* center image: x1,y1,x2,y2,rowBytes (32..36) */
 #define I_SRC_F 37   /* frame image (37..41) */
 #define I_DST 42     /* destination image (42..46) */
@@ -82,6 +83,11 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define F_GH 56      /* NLM guide: weight sharpness */
 #define F_W2GATE 57  /* 2nd pass: structure-gate protection 0..1 */
 #define F_W2K 58     /* 2nd pass: noise-power multiplier in the oracle Wiener gain */
+#define F_TGD0 59    /* temporal guide: tolerated guide patch distance (pure-noise mean + ofs * sd) */
+#define F_TGSKIP 60  /* temporal guide: zero-offset guide distance above which the motion search runs */
+#define F_TGINVT 61  /* temporal guide: 1 / weight falloff of the guide distance */
+#define F_TGBIAS 62  /* temporal guide: a searched offset must beat the zero offset by this much */
+#define F_TGNW 63    /* temporal guide: scale of the noisy-patch falloff (1 = unchanged, < 1 = looser) */
 
 /* kernel ids (order must match name tables) */
 enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_COUNT };
