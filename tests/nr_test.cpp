@@ -1,5 +1,6 @@
 // 합성 영상으로 코어 파이프라인 검증: PSNR 개선, 프로파일 추정 정확도, 대형 프레임 처리 시간
 #include "../src/nr_api.h"
+#include "../src/nr_settings.h"
 #include <random>
 #include <thread>
 #include <chrono>
@@ -80,6 +81,16 @@ int main(int argc, char** argv) {
     J.tileBytes = (size_t)10 << 20; J.dst = ImgRef{ b.data(), W0*16, 0,0,W0,H0 }; render_cpu(J, e);
     double md = 0; for (size_t i = 0; i < a.size(); ++i) md = std::max(md, (double)std::fabs(a[i]-b[i]));
     printf("tile-seam with motion+NLM (10MB tiles vs 1 tile): %.3g\n", md); if (md > 1e-5) { printf("FAIL: tile seam (ME/NLM)\n"); ++fails; } }
+  // 정지 장면에서 모션 탐색이 시간 필터 이득을 깎으면 안 된다 (노이즈가 0 이 아닌 가짜 벡터를 만들어 평균이 덜 되는 문제: 영벡터 우선 비용 meZC/meZF 로 막는다)
+  { std::vector<std::vector<float>> st(9); for (int t = 0; t < 9; ++t) makeFrame(st[t], W0, H0, 0, sg, 11 + 100 * t, true);   // 장면은 같고 노이즈만 프레임마다 다름
+    std::vector<float> clr; makeFrame(clr, W0, H0, 0, 0, 0, false);
+    float g[kBands]; white_band_gain(g); std::string sgs; { std::vector<float> v(15); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) v[c * kBands + b] = sg * g[b]; sgs = floats_to_str(v.data(), 15); }
+    auto temporal_only = [&](int motion, bool oldMotion) { KV kv; kv["temporal"] = "4"; kv["lumaNR"] = "0"; kv["chromaNR"] = "0"; kv["sharpen"] = "0"; kv["hasProfile"] = "1"; kv["sigma"] = sgs; kv["motion"] = std::to_string(motion);
+      if (oldMotion) { kv["meZC"] = "0"; kv["meZF"] = "0"; kv["mvSkip"] = "0"; kv["tScale"] = "0"; }
+      Params P; params_from_settings(kv, P); return psnr(run(st, 4, P, W0, H0), clr, W0, H0); };
+    double off = temporal_only(0, false), on = temporal_only(2, false), old = temporal_only(2, true);
+    printf("static scene, temporal R=4 only: motion off %.2f dB, motion 16px %.2f dB (without the zero-vector cost: %.2f dB)\n", off, on, old);
+    if (on < off - 0.3) { printf("FAIL: motion search costs static-scene gain\n"); ++fails; } }
   // 프로파일 추정
   { float sgm[3][kBands]; std::string e; float g[kBands]; white_band_gain(g);
     // 평탄 장면(텍스처 없는) 프레임으로 분석

@@ -41,6 +41,7 @@ inline bool write_rimg(const std::string& path, const void* data, int rowBytes, 
 inline bool read_rimg(const std::string& path, int& w, int& h, std::vector<float>& rgba, std::string& err) {
   FILE* f = std::fopen(path.c_str(), "rb"); if (!f) { err = "cannot open " + path; return false; }
   RimgHeader hd; if (std::fread(&hd, sizeof(hd), 1, f) != 1 || std::memcmp(hd.magic, "RIMG", 4) != 0 || hd.fmt != 1) { std::fclose(f); err = "bad rimg " + path; return false; }
+  if (hd.w == 0 || hd.h == 0 || hd.w > 65536 || hd.h > 65536) { std::fclose(f); err = "bad size in " + path; return false; }   // 손상된 파일로 거대한 버퍼를 잡지 않도록
   w = (int)hd.w; h = (int)hd.h; rgba.resize((size_t)w * h * 4);
   std::vector<uint16_t> row((size_t)w * 4);
   for (int y = 0; y < h; ++y) { if (std::fread(row.data(), 2, row.size(), f) != row.size()) { std::fclose(f); err = "truncated " + path; return false; }

@@ -47,11 +47,12 @@ inline bool file_exists(const std::string& p) {
   return access(p.c_str(), F_OK) == 0;
 #endif
 }
+// 세션 폴더는 같은 사용자의 플러그인/프로파일러만 읽고 쓴다(POSIX 0700)
 inline void make_dirs(const std::string& p) {
 #if defined(_WIN32)
   std::wstring w = widen(p); for (size_t i = 3; i < w.size(); ++i) if (w[i] == L'\\') { w[i] = 0; CreateDirectoryW(w.c_str(), nullptr); w[i] = L'\\'; } CreateDirectoryW(w.c_str(), nullptr);
 #else
-  std::string cur; for (size_t i = 0; i <= p.size(); ++i) { if (i == p.size() || p[i] == '/') { if (!cur.empty()) { std::string d = cur; mkdir(d.c_str(), 0777); } } if (i < p.size()) cur += p[i]; }
+  std::string cur; for (size_t i = 0; i <= p.size(); ++i) { if (i == p.size() || p[i] == '/') { if (!cur.empty()) { std::string d = cur; mkdir(d.c_str(), 0700); } } if (i < p.size()) cur += p[i]; }
 #endif
 }
 inline void remove_file(const std::string& p) {

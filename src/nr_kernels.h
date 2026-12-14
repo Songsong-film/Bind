@@ -98,7 +98,7 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
   int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
   float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
   float hr[NR_HBINS], hg[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; }
-  const int hist = a.f[F_SCMAX] > 0.0f;
+  const int hist = a.f[F_SCMAX] > 0.0f && (y & 1) == 0;   /* a quarter of the sample grid is plenty for a quantile (every 2nd row, every 2nd column) */
   int gy = a.i[I_SRC_C + 1] + y * stride;
   for (int ci = 0; ci < cols; ++ci) {
     int gx = a.i[I_SRC_C] + ci * stride;
@@ -107,7 +107,7 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
     nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
     nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
     for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
-    if (hist) {
+    if (hist && (ci & 1) == 0) {
       float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
       for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
         GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3, gy + j - 3); float u[3], w[3];
@@ -139,7 +139,7 @@ NR_END
 
 /* quantile (25%) of a log-binned histogram, interpolated in the log domain */
 NR_FN float nr_hq25(PV float* h, float n) {
-  float target = 0.25f * n, cum = 0.0f; int b = 0;
+  float target = 0.25f * n, cum = 0.0f; int b = 0;   /* n = number of histogram samples */
   while (b < NR_HBINS - 1 && cum + h[b] < target) { cum += h[b]; ++b; }
   float fr = h[b] > 0.0f ? (target - cum) / h[b] : 0.5f; fr = fr < 0.0f ? 0.0f : (fr > 1.0f ? 1.0f : fr);
   return 0.0625f * expf(0.34657359f * ((float)b + fr));   /* 0.0625 * 2^((b + fr) / 2) */
@@ -162,7 +162,10 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
   int use = 1; if (dg < 0.02f) use = 0; if (a.i[I_REPEAT] != 0 && dg < 1.0f) use = 0;
   float sr = 1.0f, sg = 1.0f;
   if (a.f[F_SCMAX] > 0.0f) {                              /* real footage: the frame-to-frame patch distance runs above the noise model (non-white, signal dependent noise, sub-pixel drift). The 25% quantile is set by the quiet (flat, static) pixels */
-    sr = nr_hq25(hr, n) / a.f[F_TQ]; sg = nr_hq25(hg, n) / a.f[F_TGQ];
+    float hn = 0.0f; for (int k = 0; k < NR_HBINS; ++k) hn += hr[k];
+    if (hn > 0.0f) {
+      sr = nr_hq25(hr, hn) / a.f[F_TQ]; sg = nr_hq25(hg, hn) / a.f[F_TGQ];
+    }
     sr = sr < 1.0f ? 1.0f : (sr > a.f[F_SCMAX] ? a.f[F_SCMAX] : sr); sg = sg < 1.0f ? 1.0f : (sg > a.f[F_SCMAX] ? a.f[F_SCMAX] : sg);
   }
   info[0] = use ? sr : 0.0f; info[4] = sg;
