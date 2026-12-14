@@ -76,8 +76,9 @@ inline int effective_radius(const KV& kv) {
 // 루마 노이즈 총량(sigma)에서 0..1 의 "노이즈 정도" t 를 구하고(0.3% -> 0, 2.4% -> 1) 제거량·시간 프레임 수·디테일 보호를 정한다.
 // hasNeighbours = false(단일 프레임/정지 이미지)면 시간 필터는 0.
 struct AutoTune { double lumaNR, chromaNR, detail; int temporal; };
+constexpr int kAutoMaxR = 4;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 4장 = 9프레임). 그 이상은 사용자가 직접 올린다(렌더 시간·메모리 증가).
 // auto_tune 계수. 기본값이 출시 값이고, tests/nr_real_eval, nr_bench 가 값을 바꿔 가며 비교할 때만 다른 값을 넘긴다.
-//  still = 단일 프레임(정지 이미지): 실촬영 노이즈/기준 쌍(tools/fetch_real_noise.py, NIND)으로 조정. video = 이웃 프레임 있음: 합성 벤치로 조정(실촬영 연속 프레임 데이터가 없어 그대로 둠).
+//  still = 단일 프레임(정지 이미지): 실촬영 노이즈/기준 쌍(tools/fetch_real_noise.py, NIND)으로 조정. video = 이웃 프레임 있음: 합성 벤치 + 삼각대 실촬영(F-log2 ISO 6400, tools/static_eval.py)으로 조정. 시간 프레임 수와 루마 제거량을 늘려도 디테일 지표(keep)가 거의 그대로라 강하게 잡았다(docs/DEV_GUIDE_KO.md 8장).
 //  t = clamp(log2(s / sRef) / tDiv, tMin, 1)  (s = 루마 노이즈 총량 σ).  제거량 = clamp(base + slope * t, [min, max]) (%)
 struct AutoTuneMode {
   double sRef, tDiv, tMin;
@@ -88,7 +89,7 @@ struct AutoTuneMode {
 struct AutoTuneCoef {
   bool capSigma = true;        // 단일 프레임: 렌더와 같은 거친 대역 상한을 적용한 σ 로 t 를 계산 (질감이 섞인 거친 대역이 노이즈 정도를 부풀리지 않도록)
   AutoTuneMode still = { 0.003, 5.0, -0.4, { 45.0, 40.0, 40.0, 85.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 70.0, -10.0 }, { 0.0, 0.0 } };
-  AutoTuneMode video = { 0.003, 3.0, -0.4, { 35.0, 35.0, 30.0, 70.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 55.0, -15.0 }, { 1.0, 3.0 } };
+  AutoTuneMode video = { 0.003, 3.0, -0.4, { 40.0, 35.0, 30.0, 75.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 55.0, -15.0 }, { 1.0, 5.0 } };
 };
 // "이름=값" 으로 계수 하나를 바꾼다(평가 도구용). 이름: capSigma, {still|video}.{sRef|tDiv|tMin|luma0..3|chroma0..3|detail0..1|temporal0..1}. 알 수 없는 이름이면 false.
 inline bool set_auto_tune_coef(AutoTuneCoef& k, const std::string& name, double v) {
@@ -113,7 +114,7 @@ inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours, const A
   // 동영상(이웃 프레임 있음): 시간 필터가 노이즈 대부분을 지우므로 공간 제거량을 낮춰 디테일 우선. 단일 프레임은 공간 필터가 주 수단
   AutoTune r; r.lumaNR = lin(m.luma); r.chromaNR = lin(m.chroma);
   r.detail = m.detail[0] + m.detail[1] * std::min(1.0, std::max(0.0, t));
-  r.temporal = hasNeighbours ? std::max(1, std::min(kMaxR, (int)std::lround(m.temporal[0] + m.temporal[1] * std::max(0.0, t)))) : 0;
+  r.temporal = hasNeighbours ? std::max(1, std::min(kAutoMaxR, (int)std::lround(m.temporal[0] + m.temporal[1] * std::max(0.0, t)))) : 0;
   return r;
 }
 // 호스트가 축소 해상도로 렌더할 때(프록시/재생 해상도 낮춤) 전체 해상도에서 측정한 프로파일을 맞춘다.

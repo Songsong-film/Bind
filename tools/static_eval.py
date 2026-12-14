@@ -6,8 +6,8 @@ tools/extract_video_crops.py 로 만든 크롭 폴더를 쓴다 (정지 구간 [
  - 삼각대가 미세하게 흔들리므로 프레임마다 전역 이동(서브픽셀)을 위상상관으로 구해 Lanczos 로 센터 좌표에 맞춘다
    (이동 추정은 질감이 있는 --shift-crop 들의 중앙값; 평탄한 크롭은 이동을 못 구한다).
  - 정답의 남은 노이즈(σ²/N)는 mse 에서 빼서 보정한다 (mse_in*(1/N)을 out 에서도 뺀다).
- 지표 (Y 휘도): mse_in/mse_out (x1e-6), dB = 10log10(mse_in/mse_out), 대역별 오차 이득 b1..b3 (1 = 가는 디테일),
- keepN = <out_N, gt_N>/<in_N, gt_N> (1.0 = 디테일 손상 없음), ratio = 잔류 노이즈 고주파 비.
+ 지표 (Y 휘도): mse_in/mse_out (x1e-6), dB = 10log10(mse_in/mse_out), 대역별 오차 이득 b1..b3 (1 = 가는 디테일), lowdB = 3단계 아래 저주파(얼룩) 오차 이득,
+ keepN = <out_N, gt_N>/<in_N, gt_N> (1.0 = 디테일 손상 없음), ratio = 잔류 노이즈 고주파 비, cdB = 색차(직교 반대색 C1+C2) 오차 이득.
 사용: python static_eval.py --dir /tmp/st --crop wall --crop glass --centers 70,84 --k 4 --cli ./bind_cli [key=value ...]
 필요: numpy, opencv-python(headless), bind_cli."""
 import argparse, os, sys, tempfile, json
@@ -24,6 +24,18 @@ def shift_img(x, dx, dy):
     """x 를 (dx,dy) 만큼 옮긴 영상 (Lanczos)."""
     m = np.float32([[1, 0, dx], [0, 1, dy]])
     return np.stack([cv2.warpAffine(x[..., c], m, (x.shape[1], x.shape[0]), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT) for c in range(x.shape[2])], axis=2) if x.ndim == 3 else cv2.warpAffine(x, m, (x.shape[1], x.shape[0]), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT)
+
+
+def chroma(x):
+    """직교 반대색 변환의 색차 2채널 (엔진의 nr_rgb2ycc 와 같은 식)."""
+    return np.stack([(x[..., 0] - x[..., 2]) * 0.70710678, (x[..., 0] - 2 * x[..., 1] + x[..., 2]) * 0.40824829], axis=-1)
+
+
+def gain_e(xt, o, gt, m, n, k):
+    """색차 채널 k 의 (입력 오차, 출력 오차) — 정답 잔여 노이즈 보정 포함."""
+    ci, co, cg = chroma(xt)[..., k], chroma(o)[..., k], chroma(gt)[..., k]
+    ei = float(np.mean((ci - cg)[m] ** 2)); eo = float(np.mean((co - cg)[m] ** 2))
+    return np.array([ei * (1 - 1 / n), eo - ei / n])
 
 
 def estimate_shifts(d, crops, idx):
@@ -59,7 +71,7 @@ def main():
     if a.no_align: sh[:] = 0
     print('shifts px: x %.2f..%.2f  y %.2f..%.2f (frames %d..%d)' % (sh[:, 0].min(), sh[:, 0].max(), sh[:, 1].min(), sh[:, 1].max(), a.s0, a.s1))
     rows = []; pool = [[0.0, 0.0] for _ in range(3)]
-    print('%-6s %4s %4s | %7s %7s %6s | %6s %6s %6s | %5s %5s %5s | %5s | %s' % ('crop', 'ctr', 'Ngt', 'mse_in', 'mse_out', 'dB', 'b1dB', 'b2dB', 'b3dB', 'keep1', 'keep2', 'keep3', 'ratio', 'auto'))
+    print('%-6s %4s %4s | %7s %7s %6s | %6s %6s %6s %6s | %5s %5s %5s | %5s | %6s | %s' % ('crop', 'ctr', 'Ngt', 'mse_in', 'mse_out', 'dB', 'b1dB', 'b2dB', 'b3dB', 'lowdB', 'keep1', 'keep2', 'keep3', 'ratio', 'cdB', 'auto'))
     for crop in a.crop:
         for cs in a.centers.split(','):
             c = int(cs); K = a.k; win = list(range(c - K, c + K + 1)); excl = set(range(c - K - a.margin, c + K + a.margin + 1))
@@ -86,8 +98,11 @@ def main():
                 ei = float(np.mean(((bi[j] - bg[j])[m]) ** 2)) * (1 - 1 / n); eo = max(float(np.mean(((bo[j] - bg[j])[m]) ** 2)) - float(np.mean(((bi[j] - bg[j])[m]) ** 2)) / n, 1e-14)
                 bdb.append(10 * np.log10(ei / eo)); den = float(np.sum((bi[j] * bg[j])[m])); num = float(np.sum((bo[j] * bg[j])[m])); keep.append(num / den if den > 1e-9 else float('nan')); pool[j][0] += num; pool[j][1] += den
             ratio = float(np.sqrt(np.mean(bo[0][m] ** 2) / np.mean(bi[0][m] ** 2)))
-            row = dict(crop=crop, c=c, n=n, e_in=e_in * 1e6, e_out=e_out * 1e6, db=10 * np.log10(e_in / e_out), b=bdb, keep=keep, ratio=ratio); rows.append(row)
-            print('%-6s %4d %4d | %7.1f %7.1f %+6.2f | %+6.2f %+6.2f %+6.2f | %5.3f %5.3f %5.3f | %5.3f | %s' % (crop, c, n, row['e_in'], row['e_out'], row['db'], *bdb, *keep, ratio, info.get('auto', '')))
+            lo = lambda z: z - sum(bands(z))                                                              # 3단계 아래 저주파
+            gain = lambda a_, b_, g_: 10 * np.log10(float(np.mean((a_ - g_)[m] ** 2)) * (1 - 1 / n) / max(float(np.mean((b_ - g_)[m] ** 2)) - float(np.mean((a_ - g_)[m] ** 2)) / n, 1e-14))
+            ldb = gain(lo(yt), lo(yo), lo(yg)); cdb = 10 * np.log10(sum(gain_e(xt, o, gt, m, n, k) for k in (0, 1))[0] / max(sum(gain_e(xt, o, gt, m, n, k) for k in (0, 1))[1], 1e-14))
+            row = dict(crop=crop, c=c, n=n, e_in=e_in * 1e6, e_out=e_out * 1e6, db=10 * np.log10(e_in / e_out), b=bdb, keep=keep, ratio=ratio, ldb=ldb, cdb=cdb); rows.append(row)
+            print('%-6s %4d %4d | %7.1f %7.1f %+6.2f | %+6.2f %+6.2f %+6.2f %+6.2f | %5.3f %5.3f %5.3f | %5.3f | %+6.2f | %s' % (crop, c, n, row['e_in'], row['e_out'], row['db'], *bdb, ldb, *keep, ratio, cdb, info.get('auto', '')))
             if a.png_dir:
                 os.makedirs(a.png_dir, exist_ok=True); h, w, _ = xt.shape; s = 300; y0, x0 = h // 2 - s // 2, w // 2 - s // 2; sl = (slice(y0, y0 + s), slice(x0, x0 + s))
                 g = 1.0 / max(float(np.percentile(gt, 99.5)), 1e-3)
@@ -95,7 +110,7 @@ def main():
                 save_image(os.path.join(a.png_dir, '%s_%03d.png' % (crop, c)), strip, bits=8)
     if rows:
         mm = lambda f: float(np.nanmean([f(r) for r in rows]))
-        print('MEAN  mse_in %.1f mse_out %.1f dB %+.2f | band dB %+.2f %+.2f %+.2f | pooled keep %.3f %.3f %.3f | ratio %.3f' % (mm(lambda r: r['e_in']), mm(lambda r: r['e_out']), mm(lambda r: r['db']), *[mm(lambda r, j=j: r['b'][j]) for j in range(3)], *[pool[j][0] / pool[j][1] for j in range(3)], mm(lambda r: r['ratio'])))
+        print('MEAN  mse_in %.1f mse_out %.1f dB %+.2f | band dB %+.2f %+.2f %+.2f low %+.2f | pooled keep %.3f %.3f %.3f | ratio %.3f | chroma dB %+.2f' % (mm(lambda r: r['e_in']), mm(lambda r: r['e_out']), mm(lambda r: r['db']), *[mm(lambda r, j=j: r['b'][j]) for j in range(3)], mm(lambda r: r['ldb']), *[pool[j][0] / pool[j][1] for j in range(3)], mm(lambda r: r['ratio']), mm(lambda r: r['cdb'])))
     return 0
 
 
