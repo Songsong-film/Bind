@@ -39,12 +39,12 @@ def bands(y, levels=3):
 
 
 def load_groups(d):
-    rows = list(csv.DictReader(open(os.path.join(d, 'frames.csv')))); dup = [int(r['dup_of_prev']) for r in rows]; gid = []; g = -1
-    for x in dup:
-        if not x: g += 1
-        gid.append(g)
-    members = {}
-    for i, g in enumerate(gid): members.setdefault(g, []).append(i)
+    """frames.csv -> (gid, members): gid[프레임 번호] = 고유 프레임 그룹 번호, members[그룹] = 프레임 번호들. 프레임 번호는 extract_video_crops.py 의 --start 를 더한 파일 번호다."""
+    rows = list(csv.DictReader(open(os.path.join(d, 'frames.csv')))); gid = {}; g = -1; members = {}
+    for r in rows:
+        i = int(r['index'])
+        if not int(r['dup_of_prev']): g += 1
+        gid[i] = g; members.setdefault(g, []).append(i)
     return gid, members
 
 

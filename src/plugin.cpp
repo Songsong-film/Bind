@@ -47,7 +47,13 @@ static void nr_log(const std::string& msg) {
   try {
     std::string dir = nr::session_dir(); size_t k = dir.find_last_of("\\/"); if (k != std::string::npos) dir = dir.substr(0, k);
     nr::make_dirs(dir); FILE* f = std::fopen((dir + "/bind.log").c_str(), "ab"); if (!f) return;
-    std::time_t t = std::time(nullptr); char ts[32]; std::strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", std::localtime(&t)); std::fprintf(f, "%s  %s\n", ts, msg.c_str()); std::fclose(f);
+    std::time_t t = std::time(nullptr); std::tm tmv; char ts[32];
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);      // 렌더 스레드 여러 개가 동시에 로그를 남기므로 스레드 안전한 버전을 쓴다
+#endif
+    std::strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tmv); std::fprintf(f, "%s  %s\n", ts, msg.c_str()); std::fclose(f);
   } catch (...) {}
 }
 
@@ -214,7 +220,7 @@ static OfxStatus render(Inst* i, OfxPropertySetHandle in) {
     Img m = fetch(i->src, t + k);
     if (!m.h) { if (k == 0) good = false; continue; }
     imgs.push_back(m);
-    if (!m.ok) { if (k == 0) good = false; continue; }   // 이웃 프레임은 못 읽어도 렌더는 계속한다(센터만 필수)
+    if (!m.ok) { if (k == 0) { good = false; nr_log("error: the current frame is not 32-bit float RGBA (set the project/node to float RGBA)"); } continue; }   // 이웃 프레임은 못 읽어도 렌더는 계속한다(센터만 필수)
     if (J.nFrames < nr::kMaxFrames) {
       J.frames[J.nFrames] = nr::ImgRef{ m.data, m.rb, m.b[0], m.b[1], m.b[2], m.b[3] };
       if (k == 0) { J.centerIdx = J.nFrames; }

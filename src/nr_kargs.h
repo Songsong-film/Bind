@@ -1,7 +1,12 @@
 /* nr_kargs.h - kernel argument block shared by host code and all GPU languages (plain C, ASCII only) */
 #ifndef NR_KARGS_H
 #define NR_KARGS_H
-typedef struct { int i[64]; float f[64]; } KArgs;
+typedef struct { int i[64]; float f[96]; } KArgs;
+
+/* per-frame statistics layout (floats): one sample row = sums of d, d^2 (3+3) + two patch-distance histograms; the per-frame info table follows the rows */
+#define NR_HBINS 16
+#define NR_STATROW (6 + 2 * NR_HBINS)
+#define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance */
 
 /* integer slots */
 #define I_W 0        /* launch grid width / height (set by backend) */
@@ -18,7 +23,7 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define I_M 11
 #define I_NB 12      /* first neighbour slot group */
 #define I_NN 13      /* number of neighbour slots */
-#define I_INFO 14    /* frame info table offset: 4 floats per frame (use, fo0, fo1, fo2) */
+#define I_INFO 14    /* frame info table offset: NR_INFO_STRIDE floats per frame (use/scale, fo0, fo1, fo2, guide scale) */
 #define I_SEARCH 15
 #define I_STEP 16
 #define I_RAD 17
@@ -78,6 +83,7 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define F_TD0 36     /* temporal: expected patch distance for pure noise (calibrated from the noise profile) */
 #define F_TSKIP 37   /* temporal: distance above which the motion search runs */
 #define F_TSD 38     /* temporal: std of the pure-noise patch distance */
+#define F_MEZERO 39  /* motion estimation: extra cost of any non-zero vector (keeps noise from inventing motion in static areas) */
 #define F_ND0 40     /* NLM: expected patch distance per search ring 1..8 (40..47) */
 #define F_GD0 48     /* NLM guide: expected squared guide difference per ring 1..8 (48..55), normalised like F_ND0 */
 #define F_GH 56      /* NLM guide: weight sharpness */
@@ -88,6 +94,10 @@ typedef struct { int i[64]; float f[64]; } KArgs;
 #define F_TGINVT 61  /* temporal guide: 1 / weight falloff of the guide distance */
 #define F_TGBIAS 62  /* temporal guide: a searched offset must beat the zero offset by this much */
 #define F_TGNW 63    /* temporal guide: scale of the noisy-patch falloff (1 = unchanged, < 1 = looser) */
+#define F_TQ 64      /* temporal: 25th percentile of the pure-noise patch distance (model) */
+#define F_TGQ 65     /* temporal guide: 25th percentile of the pure-noise guide patch distance (model) */
+#define F_MVSKIP 67  /* temporal: > 0 = run the offset search wherever a block vector is non-zero, even if the zero-offset distance looks like noise */
+#define F_SCMAX 66   /* temporal: upper bound of the measured noise-scale (0 = measurement off) */
 
 /* kernel ids (order must match name tables) */
 enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_COUNT };

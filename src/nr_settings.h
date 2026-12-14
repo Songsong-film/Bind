@@ -54,6 +54,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   for (int b = 0; b < kBands; ++b) { P.sLevelB[b] = 1.f; P.sAmtB[b] = b < 3 ? 1.f : (b == 3 ? coarse : coarse * 0.3f); P.sAmtBC[b] = b < 3 ? 1.f : coarseC; }
   P.detail = detail;
   P.tOfs = (float)kv_d(kv, "tOfs", 1);
+  P.mvSkip = (float)kv_d(kv, "mvSkip", 1);
+  P.tScMax = (float)kv_d(kv, "tScale", 3.0);
+  P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
   P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);
   if (quality >= 1) { P.nlm = quality >= 2 ? 5 : 3; P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일

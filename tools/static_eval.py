@@ -48,6 +48,7 @@ def main():
     ap.add_argument('--k', type=int, default=4, help='센터 양쪽 이웃 수(temporal)'); ap.add_argument('--margin', type=int, default=2, help='정답에서 창 바깥으로 더 빼는 프레임 수')
     ap.add_argument('--cli', default='bind_cli'); ap.add_argument('--profile', default='auto-t'); ap.add_argument('--no-auto-tune', action='store_true')
     ap.add_argument('--no-align', action='store_true', help='정답 만들 때 이동 보정 안 함')
+    ap.add_argument('--ideal', action='store_true', help='bind_cli 대신 창(센터±K)의 이동 보정 평균을 출력으로 쓴다: 정지 장면에서 시간 필터가 낼 수 있는 이론상 한계(참고값)')
     ap.add_argument('--pan', help='vx,vy: 장면을 프레임마다 (vx,vy) 화소씩 움직인 것으로 바꾼다. 정답(GT)을 옮긴 장면 + 원본 프레임의 실제 노이즈(센서 고정)를 합성해, 실제 노이즈로 움직임 처리를 평가한다'); ap.add_argument('--png-dir'); ap.add_argument('--shifts-json')
     a = ap.parse_args()
     idx = list(range(a.s0, a.s1 + 1)); sc = a.shift_crop or [c for c in ('glass', 'cable', 'text') if os.path.isdir(os.path.join(a.dir, c))]
@@ -75,7 +76,8 @@ def main():
                         fr = shift_img(gt, (i - c) * vx, (i - c) * vy) + nz
                         p = os.path.join(td, 'p%d.rimg' % i); write_rimg(p, np.clip(fr, 0, 1).astype(np.float32)); paths.append(p)
                     xt = read_rimg(paths[K])
-                info = run_cli(a.cli, paths, K, out, ['gamma=0', 'temporal=%d' % K] + a.settings if not any(t.startswith('temporal=') for t in a.settings) else ['gamma=0'] + a.settings, a.profile, not a.no_auto_tune); o = read_rimg(out)
+                if a.ideal: info = {'auto': 'ideal'}; o = sum(shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) for i in win) / len(win)
+                else: info = run_cli(a.cli, paths, K, out, ['gamma=0', 'temporal=%d' % K] + a.settings if not any(t.startswith('temporal=') for t in a.settings) else ['gamma=0'] + a.settings, a.profile, not a.no_auto_tune); o = read_rimg(out)
             yt, yg, yo = luma(xt), luma(gt), luma(o); m = np.zeros(yt.shape, bool); m[24:-24, 24:-24] = True; n = len(gtf)
             e_in = float(np.mean((yt - yg)[m] ** 2)) * (1 - 1 / n); e_out = float(np.mean((yo - yg)[m] ** 2)) - float(np.mean((yt - yg)[m] ** 2)) / n   # 정답 잔여 노이즈 보정
             e_out = max(e_out, 1e-12)

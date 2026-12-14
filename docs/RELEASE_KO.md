@@ -6,7 +6,7 @@
 
 | 값 | 위치 | 비고 |
 |---|---|---|
-| 버전 | 저장소 루트 `VERSION` 파일 (예: `1.0.0`) | CMake, Inno Setup, .pkg, .deb, 플러그인 버전(OfxPlugin major/minor), Info.plist 에 모두 이 값이 들어감 |
+| 버전 | 저장소 루트 `VERSION` 파일 (예: `1.1.0`) | CMake, Inno Setup, .pkg, .deb, 플러그인 버전(OfxPlugin major/minor), Info.plist 에 모두 이 값이 들어감 |
 | 플러그인 ID | `CMakeLists.txt` 의 `BIND_PLUGIN_ID` (기본 `com.bindofx.bind`) | OFX 플러그인 ID, macOS 번들 ID(`CFBundleIdentifier`), .pkg 식별자(`<ID>.pkg`)가 여기서 파생 |
 | OpenFX SDK 버전 | `.github/workflows/build.yml` 의 `OPENFX_REF` (현재 태그 `OFX_Release_1.5.1`) | 올릴 때는 이 값만 바꾸고 CI 가 통과하는지 확인 |
 

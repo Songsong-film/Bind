@@ -24,7 +24,7 @@ def fetch(url, dst):
     if os.path.exists(dst) and os.path.getsize(dst) > 0: return
     tmp = dst + '.part'
     print('download', url, flush=True)
-    with urllib.request.urlopen(url) as r, open(tmp, 'wb') as f:
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, 'wb') as f:
         while True:
             b = r.read(1 << 20)
             if not b: break

@@ -1,6 +1,6 @@
 ; Bind OFX plugin installer (Inno Setup 6). 빌드: ISCC /DAppVersion=<VERSION 파일 값> installer\windows\Bind.iss
 #ifndef AppVersion
-  #error AppVersion 이 필요합니다. 버전은 저장소 루트의 VERSION 파일 한 곳에서 관리합니다: ISCC /DAppVersion=1.0.0 ...
+  #error AppVersion 이 필요합니다. 버전은 저장소 루트의 VERSION 파일 한 곳에서 관리합니다: ISCC /DAppVersion=1.1.0 ...
 #endif
 
 [Setup]
