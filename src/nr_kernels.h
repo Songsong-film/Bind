@@ -86,10 +86,19 @@ NR_KERNEL(k_load) NR_BEGIN NR_GUARD
   GP float* A = arena + a.i[I_A]; A[i] = yy; A[px + i] = c1; A[2 * px + i] = c2;
 NR_END
 
-/* ---- 2) frame statistics: one thread per sample row; partial sums of d and d^2 (frame - center) */
+/* ---- 2) frame statistics: one thread per sample row. Partial sums of d and d^2 (frame - center) for the flicker/use decision, and two
+        histograms of the temporal patch distance at the samples (zero offset): the raw 3x3 distance and the guide (once blurred luma) distance,
+        computed exactly like k_temporal does. They measure how far the real frame-to-frame distance runs from the noise model. */
+NR_FN int nr_hbin(float D) {
+  int b = 0; float t = 0.0625f * 1.41421356f;     /* bin b: [0.0625 * 2^(b/2), 0.0625 * 2^((b+1)/2)), bin 0 also below, last bin also above */
+  while (b < NR_HBINS - 1 && D >= t) { t *= 1.41421356f; ++b; }
+  return b;
+}
 NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
   int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
   float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
+  float hr[NR_HBINS], hg[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; }
+  const int hist = a.f[F_SCMAX] > 0.0f;
   int gy = a.i[I_SRC_C + 1] + y * stride;
   for (int ci = 0; ci < cols; ++ci) {
     int gx = a.i[I_SRC_C] + ci * stride;
@@ -98,22 +107,65 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
     nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
     nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
     for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
+    if (hist) {
+      float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
+      for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
+        GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3, gy + j - 3); float u[3], w[3];
+        nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
+        nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
+        for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
+      }
+      float sc = NR_CURVE_AT(c[0] * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
+      float D = 0.0f;
+      for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
+        float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
+        float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
+        D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * is2;
+      }
+      const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
+      float gd[9]; float gm = 0.0f;
+      for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
+        float acc = 0.0f; for (int jj = 0; jj < 5; ++jj) for (int ii = 0; ii < 5; ++ii) acc += k5[jj] * k5[ii] * dd[j + jj][i + ii][0];
+        gd[j * 3 + i] = acc; gm += acc;
+      }
+      gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
+      float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
+      hr[nr_hbin(D)] += 1.0f; hg[nr_hbin(DG)] += 1.0f;
+    }
   }
-  GP float* o = arena + a.i[I_STAT] + y * 6; for (int k = 0; k < 6; ++k) o[k] = s[k];
+  GP float* o = arena + a.i[I_STAT] + y * NR_STATROW; for (int k = 0; k < 6; ++k) o[k] = s[k];
+  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; }
 NR_END
 
-/* ---- 3) per-frame decision: x = frame index - 1. info[f*4] = use flag, info[f*4+1..3] = flicker offsets */
+/* quantile (25%) of a log-binned histogram, interpolated in the log domain */
+NR_FN float nr_hq25(PV float* h, float n) {
+  float target = 0.25f * n, cum = 0.0f; int b = 0;
+  while (b < NR_HBINS - 1 && cum + h[b] < target) { cum += h[b]; ++b; }
+  float fr = h[b] > 0.0f ? (target - cum) / h[b] : 0.5f; fr = fr < 0.0f ? 0.0f : (fr > 1.0f ? 1.0f : fr);
+  return 0.0625f * expf(0.34657359f * ((float)b + fr));   /* 0.0625 * 2^((b + fr) / 2) */
+}
+/* ---- 3) per-frame decision: x = frame index - 1. info[f*STRIDE] = 0 (frame unused) or the measured noise scale of the raw patch distance (>= 1),
+        +1..3 = flicker offsets, +4 = noise scale of the guide patch distance */
 NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
   int f = x + 1, rows = a.i[I_ROWS];
-  GP const float* st = arena + a.i[I_STAT] + f * rows * 6;
+  GP const float* st = arena + a.i[I_STAT] + f * rows * NR_STATROW;
   float s1[3], s2[3]; for (int k = 0; k < 3; ++k) { s1[k] = 0.0f; s2[k] = 0.0f; }
-  for (int r = 0; r < rows; ++r) for (int k = 0; k < 3; ++k) { s1[k] += st[r * 6 + k]; s2[k] += st[r * 6 + 3 + k]; }
+  float hr[NR_HBINS], hg[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; }
+  for (int r = 0; r < rows; ++r) {
+    for (int k = 0; k < 3; ++k) { s1[k] += st[r * NR_STATROW + k]; s2[k] += st[r * NR_STATROW + 3 + k]; }
+    for (int k = 0; k < NR_HBINS; ++k) { hr[k] += st[r * NR_STATROW + 6 + k]; hg[k] += st[r * NR_STATROW + 6 + NR_HBINS + k]; }
+  }
   float n = (float)rows * (float)a.i[I_COLS], dg = 0.0f;
-  GP float* info = arena + a.i[I_INFO] + f * 4;
+  GP float* info = arena + a.i[I_INFO] + f * NR_INFO_STRIDE;
   for (int k = 0; k < 3; ++k) { float m = s1[k] / n; float v = s2[k] / n - m * m; dg += v * a.f[F_INV + k]; info[1 + k] = -a.f[F_FFLICK] * m; }
   dg /= 3.0f;
   int use = 1; if (dg < 0.02f) use = 0; if (a.i[I_REPEAT] != 0 && dg < 1.0f) use = 0;
-  info[0] = (float)use;
+  float sr = 1.0f, sg = 1.0f;
+  if (a.f[F_SCMAX] > 0.0f) {                              /* real footage: the frame-to-frame patch distance runs above the noise model (non-white, signal dependent noise, sub-pixel drift). The 25% quantile is set by the quiet (flat, static) pixels */
+    sr = nr_hq25(hr, n) / a.f[F_TQ]; sg = nr_hq25(hg, n) / a.f[F_TGQ];
+    sr = sr < 1.0f ? 1.0f : (sr > a.f[F_SCMAX] ? a.f[F_SCMAX] : sr); sg = sg < 1.0f ? 1.0f : (sg > a.f[F_SCMAX] ? a.f[F_SCMAX] : sg);
+  }
+  info[0] = use ? sr : 0.0f; info[4] = sg;
 NR_END
 
 NR_FN float nr_median(PV float* v, int n) {
@@ -128,17 +180,17 @@ NR_KERNEL(k_dust) NR_BEGIN NR_GUARD
   float c[3]; c[0] = cen[i]; c[1] = cen[px + i]; c[2] = cen[2 * px + i];
   float med[3]; med[0] = c[0]; med[1] = c[1]; med[2] = c[2];
   float v[12]; int n = 0, hit = 0;
-  for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) ++n;
+  for (int k = 0; k < nN; ++k) if (info[(k + 1) * NR_INFO_STRIDE] > 0.5f) ++n;
   if (n >= 3) {
     float sigY = a.f[F_SIGY];
-    int m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = nb[k * 3 * px + i] + info[(k + 1) * 4 + 1]; }
+    int m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * NR_INFO_STRIDE] > 0.5f) { v[m++] = nb[k * 3 * px + i] + info[(k + 1) * NR_INFO_STRIDE + 1]; }
     float md = nr_median(v, n);
-    m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = fabsf(nb[k * 3 * px + i] + info[(k + 1) * 4 + 1] - md); }
+    m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * NR_INFO_STRIDE] > 0.5f) { v[m++] = fabsf(nb[k * 3 * px + i] + info[(k + 1) * NR_INFO_STRIDE + 1] - md); }
     float mad = nr_median(v, n);
     if (fabsf(c[0] - md) > a.f[F_DTHR] * sigY && mad < a.f[F_DCONS] * sigY) {
       hit = 1;
       for (int ch = 0; ch < 3; ++ch) {
-        m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * 4] > 0.5f) { v[m++] = nb[(k * 3 + ch) * px + i] + info[(k + 1) * 4 + 1 + ch]; }
+        m = 0; for (int k = 0; k < nN; ++k) if (info[(k + 1) * NR_INFO_STRIDE] > 0.5f) { v[m++] = nb[(k * 3 + ch) * px + i] + info[(k + 1) * NR_INFO_STRIDE + 1 + ch]; }
         med[ch] = nr_median(v, n);
       }
     }
@@ -163,7 +215,7 @@ NR_KERNEL(k_mec) NR_BEGIN NR_GUARD
     float sad = 0.0f;
     for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i)
       sad += fabsf(nr_at(cp, dw, dh, x0 + i, y0 + j) - nr_at(np, dw, dh, x0 + i + dx, y0 + j + dy));
-    sad = sad * (1.0f / 64.0f) + a.f[F_MEBIAS] * (float)(NR_IABS(dx) + NR_IABS(dy));
+    sad = sad * (1.0f / 64.0f) + a.f[F_MEBIAS] * (float)(NR_IABS(dx) + NR_IABS(dy)) + ((dx | dy) != 0 ? a.f[F_MEZERO] : 0.0f);
     if (sad < best) { best = sad; bx = dx; by = dy; }
   }
   GP float* o = arena + a.i[I_C] + (y * a.i[I_CBW] + x) * 2; o[0] = (float)bx; o[1] = (float)by;
@@ -183,7 +235,7 @@ NR_KERNEL(k_mef) NR_BEGIN NR_GUARD
       int ox = ox0 + dx, oy = oy0 + dy; float sad = 0.0f;
       for (int j = 0; j < 16; ++j) for (int i = 0; i < 16; ++i)
         sad += fabsf(nr_at(cp, w, h, x0 + i, y0 + j) - nr_at(np, w, h, x0 + i + ox, y0 + j + oy));
-      sad = sad * (1.0f / 256.0f) + a.f[F_MEBIAS] * 0.25f * (float)(NR_IABS(ox) + NR_IABS(oy));
+      sad = sad * (1.0f / 256.0f) + a.f[F_MEBIAS] * 0.25f * (float)(NR_IABS(ox) + NR_IABS(oy)) + ((ox | oy) != 0 ? a.f[F_MEZERO] : 0.0f);
       if (sad < best) { best = sad; bx = ox; by = oy; }
     }
   }
@@ -235,37 +287,45 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   int bxa = nr_clampi(bx0 + (((x & 15) < 8) ? -1 : 1), 0, bw - 1), bya = nr_clampi(by0 + (((y & 15) < 8) ? -1 : 1), 0, bh - 1);
   bx0 = nr_clampi(bx0, 0, bw - 1); by0 = nr_clampi(by0, 0, bh - 1);
   for (int n = 0; n < nN; ++n) {
-    if (info[(n + 1) * 4] < 0.5f) continue;
+    if (info[(n + 1) * NR_INFO_STRIDE] < 0.5f) continue;
     ++used;
     GP const float* nbn = nb + n * 3 * px;
     GP const float* gnb = arena + guideOff + (n + 1) * px;
-    float fo0 = info[(n + 1) * 4 + 1], fo1 = info[(n + 1) * 4 + 2], fo2 = info[(n + 1) * 4 + 3];
+    float fo0 = info[(n + 1) * NR_INFO_STRIDE + 1], fo1 = info[(n + 1) * NR_INFO_STRIDE + 2], fo2 = info[(n + 1) * NR_INFO_STRIDE + 3];
+    /* measured noise scale of this frame pair: distances are divided by it, so thresholds and weights follow the real frame-to-frame noise */
+    float iR = 1.0f / info[(n + 1) * NR_INFO_STRIDE], iGd = 1.0f / info[(n + 1) * NR_INFO_STRIDE + 4];
+    float rinv0 = inv0 * iR, rinv1 = inv1 * iR, rinv2 = inv2 * iR, ginv0 = inv0 * iGd, yinv0 = useG ? ginv0 : rinv0;
     float e[3]; int cx = 0, cy = 0;
-    float D = nr_distFull(cen, nbn, px, w, h, x, y, 0, 0, fo0, fo1, fo2, inv0, inv1, inv2, lf, e);
+    float D = nr_distFull(cen, nbn, px, w, h, x, y, 0, 0, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
     float DG = 0.0f;                                     /* guide distance of the chosen offset */
-    if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, 0, 0, fo0, inv0, lf);
-    if (useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP])) {   /* static areas skip the search (threshold calibrated to the noise) */
+    if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, 0, 0, fo0, ginv0, lf);
+    int needS = useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]);   /* static areas skip the search (threshold calibrated to the noise) */
+    if (!needS && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
+      GP const float* mv0 = arena + a.i[I_MVF] + n * bw * bh * 2;
+      for (int q = 0; q < 4; ++q) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; if (mv0[(byy * bw + bxx) * 2] != 0.0f || mv0[(byy * bw + bxx) * 2 + 1] != 0.0f) needS = 1; }
+    }
+    if (needS) {
       GP const float* sc_ = useG ? gcen : cen; GP const float* sn_ = useG ? gnb : nbn;   /* plane pair the offsets are chosen on (a Y plane comes first in a frame group) */
       float zeroBias = useG ? a.f[F_TGBIAS] : 0.86f * a.f[F_TSD];
-      float bestY = nr_distY(sc_, sn_, w, h, x, y, 0, 0, fo0, inv0, lf) + zeroBias;   /* zero vector competes with a small bias */
+      float bestY = nr_distY(sc_, sn_, w, h, x, y, 0, 0, fo0, yinv0, lf) + zeroBias;   /* zero vector competes with a small bias */
       if (useME) {                                       /* motion vector candidates: own block + nearest neighbours */
         GP const float* mv = arena + a.i[I_MVF] + n * bw * bh * 2;
         for (int q = 0; q < 4; ++q) {
           int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0;
           int mx = (int)mv[(byy * bw + bxx) * 2], my = (int)mv[(byy * bw + bxx) * 2 + 1];
-          float dy2 = nr_distY(sc_, sn_, w, h, x, y, mx, my, fo0, inv0, lf);
+          float dy2 = nr_distY(sc_, sn_, w, h, x, y, mx, my, fo0, yinv0, lf);
           if (dy2 < bestY) { bestY = dy2; cx = mx; cy = my; }
         }
       }
       float bestS = 1e30f; int bx = cx, by = cy;
       if (S > 0) for (int oy = -S; oy <= S; ++oy) for (int ox = -S; ox <= S; ++ox) {
-        float dy = nr_distY(sc_, sn_, w, h, x, y, cx + ox, cy + oy, fo0, inv0, lf) + pen * (float)(ox * ox + oy * oy);
+        float dy = nr_distY(sc_, sn_, w, h, x, y, cx + ox, cy + oy, fo0, yinv0, lf) + pen * (float)(ox * ox + oy * oy);
         if (dy < bestS) { bestS = dy; bx = cx + ox; by = cy + oy; }
       }
       if (bx != 0 || by != 0) {
-        float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, inv0, inv1, inv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+        float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
         if (useG) {                                      /* the guide decided: take the searched offset only if it beats the zero offset there */
-          float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, inv0, lf);
+          float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, ginv0, lf);
           if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
         } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
       }
