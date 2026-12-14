@@ -3,3 +3,5 @@ dist/
 *.o
 *.obj
 .vs/
+__pycache__/
+*.pyc
