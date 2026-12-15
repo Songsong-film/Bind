@@ -71,6 +71,7 @@ void block_band_sigmas(std::vector<float> cur[3], float sg[3][kBands]) {
 // 모든 셀을 모아 하위 백분위를 쓰면 평탄한 셀(순수 노이즈)이 대표가 된다. 백분위의 치우침은 같은 스펙트럼의 합성 노이즈로 보정한다.
 const int kCell[kBands] = { 8, 8, 16, 16, 32 };
 const float kPct = 0.2f;
+constexpr float kTemporalSigmaBias = 1.30f;   // 시간 추정 프로파일 보정 배율 (analyze_cpu 끝부분 설명 참고)
 void block_cells(std::vector<float> cur[3], std::vector<float> cells[3][kBands]) {
   const int B = kB; std::vector<float> tmp(B * B), nxt(B * B); const float k[5] = { 1, 4, 6, 4, 1 };
   for (int c = 0; c < 3; ++c) for (int j = 1; j <= kBands; ++j) {
@@ -249,7 +250,10 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
     robust_sigmas_blk(cl, mL, tcv, tsg); }
   // 결과: 시간 추정을 그대로 쓴다. 예전에는 공간 추정 x1.25 를 상한으로 뒀는데, 공간 추정(모든 셀의 하위 백분위)은 노이즈가 밝기·색에 따라
   // 크게 달라지는 영상(로그 촬영)에서 화면 대부분의 노이즈를 절반 가까이로 과소 추정해 상한이 오히려 시간 추정을 깎았다(F-log2 ISO 6400: 0.32% vs 실제 0.73%).
-  for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) out[c][b] = tsg[c][b];
+  // 실촬영 영상의 시간 추정은 일정하게 작게 나온다: 셀/블록 중앙값 추정은 백색 가우시안 노이즈 기준으로 보정했는데 실제 노이즈는 셀마다 세기가 달라
+  // (밝기·색·공간 상관) 중앙값이 평균 제곱근보다 낮다. 같은 값(x1.30)이 RED 4K 전/후 영상 쌍(정지 프레임 평균 정답 대비 오차)과 F-log2 ISO 6400 정지 GT(+9.56 -> +10.4 dB),
+  // 합성 벤치(+9.68 -> +10.2 dB)에서 모두 결과를 개선했다(디테일 유지율은 최대 1~2% 하락). 사용자의 노이즈 레벨 슬라이더는 이 값 위에서 그대로 동작한다.
+  for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) out[c][b] = tsg[c][b] * kTemporalSigmaBias;
   for (int i = 0; i < 8; ++i) curveOut[i] = tcv[i];
   if (usedBlocks) { usedBlocks->clear(); std::vector<int> seen(nx * ny, 0); for (auto& e : sel) if (!seen[e.blk]++) { usedBlocks->push_back(cands[e.blk].gx); usedBlocks->push_back(cands[e.blk].gy); } }
   if (info) { float t = 0; for (int b = 0; b < kBands; ++b) t += out[0][b] * out[0][b]; info->temporal = true; info->blocks = (int)sel.size(); info->temporalTotal = std::sqrt(t); }
