@@ -8,6 +8,7 @@
 namespace nr {
 // 설정 키: gamma(0/1) lumaNR chromaNR (%) temporal(0..6) detail(%) sharpen(%) blend(%) quality(0 Fast/1 Balanced/2 High)
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
+//          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..3)
 //          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats)
 // 거친 대역 σ 상한(공간 추정 프로파일 전용): 질감/큰 구조(커튼 주름 등)가 평탄 영역 측정에 섞이면 거친 대역 σ가 화이트 노이즈 이론값보다
@@ -56,6 +57,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.tOfs = (float)kv_d(kv, "tOfs", 1);
   P.mvSkip = (float)kv_d(kv, "mvSkip", 1);
   P.tScMax = (float)kv_d(kv, "tScale", 3.0);
+  P.fbTol = (float)kv_d(kv, "fbTol", 1.0); P.fbRad = (int)kv_d(kv, "fbRad", 3); P.fbMin = (int)kv_d(kv, "fbMin", 3); P.fbMfr = (int)kv_d(kv, "fbMfr", 1); if (kv_d(kv, "fb", 1) < 0.5) P.fbTol = 0.f;
+  // 순/역 모션 일관성: 순방향(센터->이웃)과 역방향(이웃->센터) 블록 벡터가 서로 되돌아오는 곳만 진짜 움직임으로 보고, 그 벡터를 주변(fbRad 블록) 평탄 블록의
+  // 기본 벡터로 쓴다(정지 장면의 0 벡터 자리). 노이즈만 있는 평탄부는 블록 SAD 로 벡터를 못 정해 패닝에서도 0 벡터로 평균하며 저주파가 번졌다. 일치하는 벡터가 없으면 0 이라 정지 장면은 그대로.
   P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
   P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);

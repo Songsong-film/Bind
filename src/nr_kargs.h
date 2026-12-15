@@ -39,6 +39,8 @@ typedef struct { int i[64]; float f[96]; } KArgs;
 #define I_STAT 27
 #define I_REPEAT 28
 #define I_TGD 29     /* temporal guide planes (blurred luma, 1 plane per frame, centre first), 0 = off */
+#define I_MVB 30     /* backward fine motion vectors (neighbour -> centre), all neighbours: n*BW*BH*2; 0 = forward-backward check off */
+#define I_MVP 31     /* predicted (default) vector per block, all neighbours: n*BW*BH*2 (k_mvpred) */
 #define I_SRC_C 32   /* center image: x1,y1,x2,y2,rowBytes (32..36) */
 #define I_SRC_F 37   /* frame image (37..41) */
 #define I_DST 42     /* destination image (42..46) */
@@ -98,7 +100,8 @@ typedef struct { int i[64]; float f[96]; } KArgs;
 #define F_TGQ 65     /* temporal guide: 25th percentile of the pure-noise guide patch distance (model) */
 #define F_MVSKIP 67  /* temporal: > 0 = run the offset search wherever a block vector is non-zero, even if the zero-offset distance looks like noise */
 #define F_SCMAX 66   /* temporal: upper bound of the measured noise-scale (0 = measurement off) */
+#define F_FBTOL 68   /* forward-backward check: tolerated |v_fwd + v_bwd| (px, max norm) */
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_COUNT };
 #endif
