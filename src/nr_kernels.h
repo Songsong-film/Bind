@@ -274,6 +274,54 @@ NR_FN float nr_distY(GP const float* cen, GP const float* nb, int w, int h, int 
   for (int q = 0; q < 9; ++q) { float e = d[q] - lf * m; s += e * e; }
   return s * (1.0f / 9.0f) * inv0;
 }
+/* forward-backward consistency: backward vectors (neighbour -> centre) of the 16x16 block that the target position (tx, ty) falls in and of its
+   nearest neighbour blocks (the same 4 the forward candidates come from, so a target near a block edge may belong to either side).
+   Returns the smallest |v + v_bwd| (max norm): ~0 when both searches agree, large where the vector was invented by noise or the target is
+   covered by other motion. */
+NR_FN int nr_fbErr(GP const float* mvb, int bw, int bh, int tx, int ty, int vx, int vy) {
+  int b0x = tx >> 4, b0y = ty >> 4, best = 1 << 20;
+  int bax = nr_clampi(b0x + (((tx & 15) < 8) ? -1 : 1), 0, bw - 1), bay = nr_clampi(b0y + (((ty & 15) < 8) ? -1 : 1), 0, bh - 1);
+  b0x = nr_clampi(b0x, 0, bw - 1); b0y = nr_clampi(b0y, 0, bh - 1);
+  for (int q = 0; q < 4; ++q) {
+    int i = ((q & 2) ? bay : b0y) * bw + ((q & 1) ? bax : b0x);
+    int ex = NR_IABS(vx + (int)mvb[i * 2]), ey = NR_IABS(vy + (int)mvb[i * 2 + 1]), e = ex > ey ? ex : ey; best = e < best ? e : best;
+  }
+  return best;
+}
+/* ---- 4e) predicted (default) vector per 16x16 block, two passes, thread per block. A vector counts as motion only where the backward
+   search lands back on it (|v_fwd + v_bwd| <= tol).
+   I_FIRST = 1: MVF = forward vectors, MVB = backward vectors, C = out: the vector if it is such motion, else a "none" mark.
+   I_FIRST = 0: A = pass-1 output, C = out (dx,dy): the block's own vector if it is motion, else the most common motion vector among the blocks
+   within I_RAD (agreeing within 1 px, at least I_STEP of them). A pan or a moving object is carried into the flat blocks of its region, where
+   noise alone cannot pin a vector. Zero where nothing agrees (static shot, noise). */
+#define NR_NOVEC 9999.0f
+NR_KERNEL(k_mvpred) NR_BEGIN NR_GUARD
+  int bw = a.i[I_BW], bh = a.i[I_BH]; GP float* o = arena + a.i[I_C] + (y * bw + x) * 2;
+  if (a.i[I_FIRST]) {
+    GP const float* mvf = arena + a.i[I_MVF]; int vx = (int)mvf[(y * bw + x) * 2], vy = (int)mvf[(y * bw + x) * 2 + 1];
+    int ok = (vx != 0 || vy != 0) && nr_fbErr(arena + a.i[I_MVB], bw, bh, x * 16 + 8 + vx, y * 16 + 8 + vy, vx, vy) <= (int)a.f[F_FBTOL];
+    o[0] = ok ? (float)vx : NR_NOVEC; o[1] = ok ? (float)vy : NR_NOVEC;
+    return;
+  }
+  GP const float* cv = arena + a.i[I_A]; int R = a.i[I_RAD], minN = a.i[I_STEP], ox = 0, oy = 0;
+  if (cv[(y * bw + x) * 2] != NR_NOVEC) { ox = (int)cv[(y * bw + x) * 2]; oy = (int)cv[(y * bw + x) * 2 + 1]; }
+  else {
+    int bestN = minN - 1;
+    for (int j = -R; j <= R; ++j) for (int i = -R; i <= R; ++i) {
+      int u = x + i, v = y + j; if (u < 0 || v < 0 || u >= bw || v >= bh) continue;
+      float fx = cv[(v * bw + u) * 2], fy = cv[(v * bw + u) * 2 + 1]; if (fx == NR_NOVEC) continue;
+      int cnt = 0;
+      for (int jj = -R; jj <= R; ++jj) for (int ii = -R; ii <= R; ++ii) {
+        int s2 = x + ii, t2 = y + jj; if (s2 < 0 || t2 < 0 || s2 >= bw || t2 >= bh) continue;
+        float gx = cv[(t2 * bw + s2) * 2], gy = cv[(t2 * bw + s2) * 2 + 1];
+        if (fabsf(gx - fx) <= 1.0f && fabsf(gy - fy) <= 1.0f) ++cnt;   /* "none" marks never match a real vector */
+      }
+      if (cnt > bestN) { bestN = cnt; ox = (int)fx; oy = (int)fy; }
+    }
+  }
+  o[0] = (float)ox; o[1] = (float)oy;
+NR_END
+
 NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, nN = a.i[I_NN], S = a.i[I_SEARCH];
   GP const float* cen = arena + a.i[I_A]; GP const float* nb = arena + a.i[I_NB]; GP const float* info = arena + a.i[I_INFO];
@@ -283,7 +331,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * is2, inv2 = a.f[F_INV + 2] * is2;
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
   float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
-  int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME];
+  int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME]; int useFB = a.i[I_MVP] > 0;
   int guideOff = a.i[I_TGD]; int useG = guideOff > 0;     /* guide matching: offsets are chosen on lightly blurred luma, so the choice barely depends on the noise of the averaged samples */
   GP const float* gcen = arena + guideOff;
   int bx0 = x >> 4, by0 = y >> 4;
@@ -298,24 +346,27 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     /* measured noise scale of this frame pair: distances are divided by it, so thresholds and weights follow the real frame-to-frame noise */
     float iR = 1.0f / info[(n + 1) * NR_INFO_STRIDE], iGd = 1.0f / info[(n + 1) * NR_INFO_STRIDE + 4];
     float rinv0 = inv0 * iR, rinv1 = inv1 * iR, rinv2 = inv2 * iR, ginv0 = inv0 * iGd, yinv0 = useG ? ginv0 : rinv0;
-    float e[3]; int cx = 0, cy = 0;
-    float D = nr_distFull(cen, nbn, px, w, h, x, y, 0, 0, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
+    /* default vector: zero, or (fb) the motion that forward and backward search agree on around this block. Samples along it are
+       averaged without a search unless the patch disagrees, like zero in a static shot; any other vector must beat it by the bias */
+    int pvx = 0, pvy = 0;
+    if (useFB) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
+    GP const float* mvn = arena + a.i[I_MVF] + n * bw * bh * 2;
+    float e[3]; int cx = pvx, cy = pvy;
+    float D = nr_distFull(cen, nbn, px, w, h, x, y, pvx, pvy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
     float DG = 0.0f;                                     /* guide distance of the chosen offset */
-    if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, 0, 0, fo0, ginv0, lf);
+    if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, pvx, pvy, fo0, ginv0, lf);
     int needS = useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]);   /* static areas skip the search (threshold calibrated to the noise) */
     if (!needS && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
-      GP const float* mv0 = arena + a.i[I_MVF] + n * bw * bh * 2;
-      for (int q = 0; q < 4; ++q) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; if (mv0[(byy * bw + bxx) * 2] != 0.0f || mv0[(byy * bw + bxx) * 2 + 1] != 0.0f) needS = 1; }
+      for (int q = 0; q < 4; ++q) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; int mx = (int)mvn[(byy * bw + bxx) * 2], my = (int)mvn[(byy * bw + bxx) * 2 + 1]; if ((mx != 0 || my != 0) && (mx != pvx || my != pvy)) needS = 1; }
     }
     if (needS) {
       GP const float* sc_ = useG ? gcen : cen; GP const float* sn_ = useG ? gnb : nbn;   /* plane pair the offsets are chosen on (a Y plane comes first in a frame group) */
       float zeroBias = useG ? a.f[F_TGBIAS] : 0.86f * a.f[F_TSD];
-      float bestY = nr_distY(sc_, sn_, w, h, x, y, 0, 0, fo0, yinv0, lf) + zeroBias;   /* zero vector competes with a small bias */
-      if (useME) {                                       /* motion vector candidates: own block + nearest neighbours */
-        GP const float* mv = arena + a.i[I_MVF] + n * bw * bh * 2;
-        for (int q = 0; q < 4; ++q) {
-          int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0;
-          int mx = (int)mv[(byy * bw + bxx) * 2], my = (int)mv[(byy * bw + bxx) * 2 + 1];
+      float bestY = nr_distY(sc_, sn_, w, h, x, y, pvx, pvy, fo0, yinv0, lf) + zeroBias;   /* the default vector competes with a small bias */
+      if (useME) {                                       /* motion vector candidates: own block + nearest neighbours (+ zero when the default moves) */
+        for (int q = 0; q < ((pvx | pvy) != 0 ? 5 : 4); ++q) {   /* q == 4: zero, a candidate when the default moves */
+          int mx = 0, my = 0;
+          if (q < 4) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; mx = (int)mvn[(byy * bw + bxx) * 2]; my = (int)mvn[(byy * bw + bxx) * 2 + 1]; }
           float dy2 = nr_distY(sc_, sn_, w, h, x, y, mx, my, fo0, yinv0, lf);
           if (dy2 < bestY) { bestY = dy2; cx = mx; cy = my; }
         }
@@ -325,9 +376,9 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
         float dy = nr_distY(sc_, sn_, w, h, x, y, cx + ox, cy + oy, fo0, yinv0, lf) + pen * (float)(ox * ox + oy * oy);
         if (dy < bestS) { bestS = dy; bx = cx + ox; by = cy + oy; }
       }
-      if (bx != 0 || by != 0) {
+      if (bx != pvx || by != pvy) {
         float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
-        if (useG) {                                      /* the guide decided: take the searched offset only if it beats the zero offset there */
+        if (useG) {                                      /* the guide decided: take the searched offset only if it beats the default offset there */
           float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, ginv0, lf);
           if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
         } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }

@@ -125,6 +125,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
   const int planes = 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
   const bool useME = P.motionRange > 0 && nNb > 0;
+  const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
 
   // 프레임 통계 영역 (이미지 단위, 타일과 무관)
   const int W = cen.x2 - cen.x1, H = cen.y2 - cen.y1;
@@ -179,6 +180,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oFr = 0, oCL = 3 * nU * px, oT = oCL + 3 * px, oG = oT + 3 * px, oM = oG + px, oN = oM + px, oD = oN + 3 * px, oO = oD + 3 * px, oS = oO + 3 * px;
     const int dsw = (ew + 3) / 4, dsh = (eh + 3) / 4, dsPx = dsw * dsh, cbw = (dsw + 7) / 8, cbh = (dsh + 7) / 8, bw = (ew + 15) / 16, bh = (eh + 15) / 16;
     const int oDB = oS + px;                                   // w2 전용: 레벨별 오라클 계수
+    // 순/역 검사(fb)용: 역방향 벡터, 역방향 거친 벡터, 일치한 벡터(1차), 기본 벡터. 시간 필터가 끝날 때까지 비어 있는 작업 평면 oD(3 평면)를 빌린다
+    const int oMVB = oD, oMVBC = oMVB + nNb * bw * bh * 2, oMVK = oMVBC + cbw * cbh * 2, oMVP = oMVK + bw * bh * 2;
+    if (fb && oMVP + nNb * bw * bh * 2 > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
     const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oEnd = oGd + (tg ? nU * px : 0);
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
@@ -214,11 +218,22 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = oFr + 3 * n * px; f.i[I_C] = oMVC + (n - 1) * cbw * cbh * 2; f.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2;
         f.i[I_CBW] = cbw; f.i[I_CBH] = cbh; f.i[I_BW] = bw; f.i[I_MFR] = 3; f.f[F_MEBIAS] = P.meBias * P.sig0[0]; f.f[F_MEZERO] = P.meZeroF * P.sig0[0];
         be.launch(K_MEF, bw, bh, f, arena, arena, arena, arena);
+        if (fb) {   // 역방향: 이웃 -> 센터. 시간 필터가 끝날 때까지 oD(작업 평면)는 비어 있으므로 거기에 둔다
+          KArgs c = a; c.i[I_A] = oDS + n * dsPx; c.i[I_B] = oDS; c.i[I_C] = oMVBC;
+          be.launch(K_MEC, cbw, cbh, c, arena, arena, arena, arena);
+          KArgs g = f; g.i[I_A] = oFr + 3 * n * px; g.i[I_B] = oFr; g.i[I_C] = oMVBC; g.i[I_MFR] = std::max(0, P.fbMfr); g.i[I_MVF] = oMVB + (n - 1) * bw * bh * 2;
+          be.launch(K_MEF, bw, bh, g, arena, arena, arena, arena);
+          KArgs k = base(0); k.i[I_BW] = bw; k.i[I_BH] = bh; k.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2; k.i[I_MVB] = oMVB + (n - 1) * bw * bh * 2; k.f[F_FBTOL] = P.fbTol;
+          k.i[I_FIRST] = 1; k.i[I_C] = oMVK; be.launch(K_MVPRED, bw, bh, k, arena, arena, arena, arena);
+          k.i[I_FIRST] = 0; k.i[I_A] = oMVK; k.i[I_C] = oMVP + (n - 1) * bw * bh * 2; k.i[I_RAD] = std::max(0, P.fbRad); k.i[I_STEP] = std::max(1, P.fbMin);
+          be.launch(K_MVPRED, bw, bh, k, arena, arena, arena, arena);
+        }
       }
     }
     {
       KArgs a = base(0); a.i[I_A] = cenOff; a.i[I_NB] = oFr + 3 * px; a.i[I_NN] = nNb; a.i[I_C] = oT; a.i[I_G] = oG; a.i[I_M] = oM; a.i[I_SEARCH] = P.searchR;
       a.i[I_ME] = useME ? 1 : 0; a.i[I_MVF] = oMVF; a.i[I_BW] = bw; a.i[I_BH] = bh;
+      if (fb) a.i[I_MVP] = oMVP;                                 // 기본 벡터 (순/역 일치 벡터 전파)
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       // 가중치 = exp(-max(0, D - D0) / tau). 흰 노이즈에서 D0 = 2, tau = 0.5 (이전 값)와 같고, 상관된 노이즈는 분포 폭에 맞춰 넓어진다.
       const float tau = 0.5f * (K.tSD / tsdW) * std::max(0.1f, P.tLevel);

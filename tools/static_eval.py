@@ -62,6 +62,7 @@ def main():
     ap.add_argument('--no-align', action='store_true', help='정답 만들 때 이동 보정 안 함')
     ap.add_argument('--ideal', action='store_true', help='bind_cli 대신 창(센터±K)의 이동 보정 평균을 출력으로 쓴다: 정지 장면에서 시간 필터가 낼 수 있는 이론상 한계(참고값)')
     ap.add_argument('--pan', help='vx,vy: 장면을 프레임마다 (vx,vy) 화소씩 움직인 것으로 바꾼다. 정답(GT)을 옮긴 장면 + 원본 프레임의 실제 노이즈(센서 고정)를 합성해, 실제 노이즈로 움직임 처리를 평가한다'); ap.add_argument('--png-dir'); ap.add_argument('--shifts-json')
+    ap.add_argument('--obj', help='vx,vy[,gain[,size]]: 크롭 가운데의 정사각형 물체(정답을 180도 돌려 gain 배 밝기, 기본 0.8, 한 변 128)가 프레임마다 (vx,vy) 움직인다. 배경은 정지(또는 --pan). 가림/드러남 처리(고스팅)를 실제 노이즈로 평가하고, 가려지거나 드러나는 화소만의 오차 이득(occ dB)을 따로 낸다')
     a = ap.parse_args()
     idx = list(range(a.s0, a.s1 + 1)); sc = a.shift_crop or [c for c in ('glass', 'cable', 'text') if os.path.isdir(os.path.join(a.dir, c))]
     if a.shifts_json and os.path.exists(a.shifts_json): sh = np.array(json.load(open(a.shifts_json)))
@@ -81,11 +82,19 @@ def main():
             gt = acc / len(gtf); xt = rd(a.dir, crop, c)
             with tempfile.TemporaryDirectory() as td:
                 paths = [os.path.join(a.dir, crop, 'f%04d.rimg' % i) for i in win]; out = os.path.join(td, 'o.rimg')
-                if a.pan:
-                    vx, vy = [float(t) for t in a.pan.split(',')]; paths = []
+                if a.pan or a.obj:
+                    vx, vy = [float(t) for t in a.pan.split(',')] if a.pan else (0.0, 0.0); paths = []; gt0 = gt
+                    if a.obj:
+                        ov = [float(t) for t in a.obj.split(',')]; ox, oy = ov[0], ov[1]; og = ov[2] if len(ov) > 2 else 0.8; osz = int(ov[3]) if len(ov) > 3 else 128
+                        h_, w_ = gt.shape[:2]; tex = gt[::-1, ::-1] * og; base_m = np.zeros((h_, w_), np.float32); base_m[(h_ - osz) // 2:(h_ + osz) // 2, (w_ - osz) // 2:(w_ + osz) // 2] = 1
+                        def comp(dt):   # 배경(정지 또는 pan) 위에 dt 만큼 움직인 물체를 얹는다
+                            bg = shift_img(gt0, dt * vx, dt * vy); mk = shift_img(base_m, dt * ox, dt * oy)[..., None]
+                            return bg * (1 - mk) + shift_img(tex, dt * ox, dt * oy) * mk, mk[..., 0] > 0.5
+                        gt, m0 = comp(0); occ = np.zeros(m0.shape, bool)
+                        for i in win: occ |= comp(i - c)[1] != m0
                     for i in win:
-                        nz = shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) - gt                       # 이 프레임의 실제 노이즈(센터 좌표계)
-                        fr = shift_img(gt, (i - c) * vx, (i - c) * vy) + nz
+                        nz = shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) - gt0                      # 이 프레임의 실제 노이즈(센터 좌표계)
+                        fr = (comp(i - c)[0] if a.obj else shift_img(gt0, (i - c) * vx, (i - c) * vy)) + nz
                         p = os.path.join(td, 'p%d.rimg' % i); write_rimg(p, np.clip(fr, 0, 1).astype(np.float32)); paths.append(p)
                     xt = read_rimg(paths[K])
                 if a.ideal: info = {'auto': 'ideal'}; o = sum(shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) for i in win) / len(win)
@@ -102,7 +111,9 @@ def main():
             gain = lambda a_, b_, g_: 10 * np.log10(float(np.mean((a_ - g_)[m] ** 2)) * (1 - 1 / n) / max(float(np.mean((b_ - g_)[m] ** 2)) - float(np.mean((a_ - g_)[m] ** 2)) / n, 1e-14))
             ldb = gain(lo(yt), lo(yo), lo(yg)); cdb = 10 * np.log10(sum(gain_e(xt, o, gt, m, n, k) for k in (0, 1))[0] / max(sum(gain_e(xt, o, gt, m, n, k) for k in (0, 1))[1], 1e-14))
             row = dict(crop=crop, c=c, n=n, e_in=e_in * 1e6, e_out=e_out * 1e6, db=10 * np.log10(e_in / e_out), b=bdb, keep=keep, ratio=ratio, ldb=ldb, cdb=cdb); rows.append(row)
-            print('%-6s %4d %4d | %7.1f %7.1f %+6.2f | %+6.2f %+6.2f %+6.2f %+6.2f | %5.3f %5.3f %5.3f | %5.3f | %+6.2f | %s' % (crop, c, n, row['e_in'], row['e_out'], row['db'], *bdb, ldb, *keep, ratio, cdb, info.get('auto', '')))
+            if a.obj:   # 가려지거나 드러나는 화소만: 고스팅이 생기는 곳
+                mo = m & occ; row['odb'] = 10 * np.log10(float(np.mean((yt - yg)[mo] ** 2)) * (1 - 1 / n) / max(float(np.mean((yo - yg)[mo] ** 2)) - float(np.mean((yt - yg)[mo] ** 2)) / n, 1e-14))
+            print('%-6s %4d %4d | %7.1f %7.1f %+6.2f | %+6.2f %+6.2f %+6.2f %+6.2f | %5.3f %5.3f %5.3f | %5.3f | %+6.2f | %s%s' % (crop, c, n, row['e_in'], row['e_out'], row['db'], *bdb, ldb, *keep, ratio, cdb, info.get('auto', ''), ' occ %+6.2f' % row['odb'] if a.obj else ''))
             if a.png_dir:
                 os.makedirs(a.png_dir, exist_ok=True); h, w, _ = xt.shape; s = 300; y0, x0 = h // 2 - s // 2, w // 2 - s // 2; sl = (slice(y0, y0 + s), slice(x0, x0 + s))
                 g = 1.0 / max(float(np.percentile(gt, 99.5)), 1e-3)
@@ -110,7 +121,7 @@ def main():
                 save_image(os.path.join(a.png_dir, '%s_%03d.png' % (crop, c)), strip, bits=8)
     if rows:
         mm = lambda f: float(np.nanmean([f(r) for r in rows]))
-        print('MEAN  mse_in %.1f mse_out %.1f dB %+.2f | band dB %+.2f %+.2f %+.2f low %+.2f | pooled keep %.3f %.3f %.3f | ratio %.3f | chroma dB %+.2f' % (mm(lambda r: r['e_in']), mm(lambda r: r['e_out']), mm(lambda r: r['db']), *[mm(lambda r, j=j: r['b'][j]) for j in range(3)], mm(lambda r: r['ldb']), *[pool[j][0] / pool[j][1] for j in range(3)], mm(lambda r: r['ratio']), mm(lambda r: r['cdb'])))
+        print('MEAN  mse_in %.1f mse_out %.1f dB %+.2f | band dB %+.2f %+.2f %+.2f low %+.2f | pooled keep %.3f %.3f %.3f | ratio %.3f | chroma dB %+.2f' % (mm(lambda r: r['e_in']), mm(lambda r: r['e_out']), mm(lambda r: r['db']), *[mm(lambda r, j=j: r['b'][j]) for j in range(3)], mm(lambda r: r['ldb']), *[pool[j][0] / pool[j][1] for j in range(3)], mm(lambda r: r['ratio']), mm(lambda r: r['cdb'])) + (' | occ dB %+.2f' % mm(lambda r: r['odb']) if a.obj else ''))
     return 0
 
 
