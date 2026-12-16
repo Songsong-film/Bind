@@ -1,7 +1,7 @@
 /* nr_kargs.h - kernel argument block shared by host code and all GPU languages (plain C, ASCII only) */
 #ifndef NR_KARGS_H
 #define NR_KARGS_H
-typedef struct { int i[64]; float f[96]; } KArgs;
+typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under the 1024-byte minimum OpenCL kernel parameter size */
 
 /* per-frame statistics layout (floats): one sample row = sums of d, d^2 (3+3) + two patch-distance histograms; the per-frame info table follows the rows */
 #define NR_HBINS 16
@@ -101,7 +101,15 @@ typedef struct { int i[64]; float f[96]; } KArgs;
 #define F_MVSKIP 67  /* temporal: > 0 = run the offset search wherever a block vector is non-zero, even if the zero-offset distance looks like noise */
 #define F_SCMAX 66   /* temporal: upper bound of the measured noise-scale (0 = measurement off) */
 #define F_FBTOL 68   /* forward-backward check: tolerated |v_fwd + v_bwd| (px, max norm) */
+#define F_DCTK 69    /* DCT Wiener: noise-power multiplier in the gain P^2 / (P^2 + k*beta^2*sigma^2) */
+#define F_DCTB 70    /* DCT Wiener: partial noise return beta: input = pilot + beta * (temporal result - pilot) */
+#define F_DCTLOW 71  /* DCT Wiener: coefficients with u + v < this are taken from the pilot (coarse bands stay with the wavelets) */
+#define F_DCTS 72    /* DCT Wiener: noise std of each 8x8 DCT coefficient, 3 channels x 36 (symmetric (u,v), u <= v), 72..179 */
+#define F_DCTR 180   /* DCT Wiener: expected residual noise power of the pilot (fraction of s_k^2), subtracted from P_k^2 before the gain */
+#define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
+#define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */
+#define NR_DCT_TRI(u, v) ((u) <= (v) ? (u) * 8 - ((u) * ((u) - 1)) / 2 + (v) - (u) : (v) * 8 - ((v) * ((v) - 1)) / 2 + (u) - (v))
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_COUNT };
 #endif

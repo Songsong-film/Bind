@@ -516,6 +516,95 @@ NR_KERNEL(k_wien2) NR_BEGIN NR_GUARD
   }
 NR_END
 
+/* ---- 7c) 8x8 DCT Wiener (second spatial pass, direction aware). The pilot P (= NLM + wavelet result) is the oracle; the temporally filtered
+        image T is the input. Each overlapping 8x8 block (spacing I_STEP) is transformed; coefficient k gets the gain P_k^2 / (P_k^2 + k_n * beta^2 * s_k^2),
+        s_k = noise std of that coefficient (from the profile spectrum, F_DCTS) x residual temporal noise g x brightness curve. A fold or a weave runs in
+        one direction, so its energy lands in a few coefficients that rise above the noise, where an isotropic band sees it at noise level.
+        Partial noise return (beta): the input is P + beta * (T - P), whose noise is beta times that of T (multi-stage denoisers return ~0.3 of the
+        removed noise before the second pass). Coefficients with u + v < F_DCTLOW come from the pilot: the coarse bands stay with the wavelets.
+        Blocks are accumulated with weight Kaiser window / residual noise power (BM3D aggregation). Thread per block; one launch per position
+        class (I_OX, I_OY) so blocks of a launch never overlap and no atomics are needed (same result on every backend).
+        I_FIRST = mode: 0 copy group I_A -> I_L, 1 clear accumulators (group I_L, weight plane I_S), 2 block pass, 3 normalise into group I_B
+        (minus the residual group I_C, which k_finish adds back). Mode 2: I_A = T, pilot = I_B + I_C, I_G = temporal gain, I_M = structure gate. */
+NR_FN void nr_dct8(PV float* b, PV float* t, int inv) {   /* orthonormal 2D DCT-II (inv = 0) or its inverse, in place on b[v*8+u]; t = 64 scratch */
+  const float cs[64] = {
+    0.353553391f, 0.353553391f, 0.353553391f, 0.353553391f, 0.353553391f, 0.353553391f, 0.353553391f, 0.353553391f,
+    0.490392640f, 0.415734806f, 0.277785117f, 0.097545161f, -0.097545161f, -0.277785117f, -0.415734806f, -0.490392640f,
+    0.461939766f, 0.191341716f, -0.191341716f, -0.461939766f, -0.461939766f, -0.191341716f, 0.191341716f, 0.461939766f,
+    0.415734806f, -0.097545161f, -0.490392640f, -0.277785117f, 0.277785117f, 0.490392640f, 0.097545161f, -0.415734806f,
+    0.353553391f, -0.353553391f, -0.353553391f, 0.353553391f, 0.353553391f, -0.353553391f, -0.353553391f, 0.353553391f,
+    0.277785117f, -0.490392640f, 0.097545161f, 0.415734806f, -0.415734806f, -0.097545161f, 0.490392640f, -0.277785117f,
+    0.191341716f, -0.461939766f, 0.461939766f, -0.191341716f, -0.191341716f, 0.461939766f, -0.461939766f, 0.191341716f,
+    0.097545161f, -0.277785117f, 0.415734806f, -0.490392640f, 0.490392640f, -0.415734806f, 0.277785117f, -0.097545161f
+  };
+  for (int r = 0; r < 8; ++r) for (int k = 0; k < 8; ++k) {   /* rows */
+    float s = 0.0f;
+    for (int q = 0; q < 8; ++q) s += (inv ? cs[q * 8 + k] : cs[k * 8 + q]) * b[r * 8 + q];
+    t[r * 8 + k] = s;
+  }
+  for (int k = 0; k < 8; ++k) for (int c = 0; c < 8; ++c) {   /* columns */
+    float s = 0.0f;
+    for (int q = 0; q < 8; ++q) s += (inv ? cs[q * 8 + k] : cs[k * 8 + q]) * t[q * 8 + c];
+    b[k * 8 + c] = s;
+  }
+}
+NR_KERNEL(k_dctw) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], px = w * h, mode = a.i[I_FIRST];
+  if (mode == 0 || mode == 1 || mode == 3) {
+    int i = y * w + x;
+    for (int c = 0; c < 3; ++c) {
+      if (mode == 0) arena[a.i[I_L] + c * px + i] = arena[a.i[I_A] + c * px + i];
+      else if (mode == 1) arena[a.i[I_L] + c * px + i] = 0.0f;
+      else { float wt = arena[a.i[I_S] + i]; if (wt > 0.0f) arena[a.i[I_B] + c * px + i] = arena[a.i[I_L] + c * px + i] / wt - arena[a.i[I_C] + c * px + i]; }
+    }
+    if (mode == 1) arena[a.i[I_S] + i] = 0.0f;
+    return;
+  }
+  int st = a.i[I_STEP], x0 = a.i[I_OX] + 8 * x - 8 + st, y0 = a.i[I_OY] + 8 * y - 8 + st;
+  if (x0 >= w || y0 >= h) return;
+  const float kw[8] = { 0.438676f, 0.681324f, 0.876840f, 0.985823f, 0.985823f, 0.876840f, 0.681324f, 0.438676f };   /* Kaiser, beta = 2 */
+  GP const float* G = arena + a.i[I_G];
+  float gm = 0.0f;
+  GP const float* SG = arena + a.i[I_M]; float gs = 0.0f;   /* structure gate (k_struct): 0 noise only .. 1 clear detail */
+  for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) { gm += nr_at(G, w, h, x0 + i, y0 + j); gs += nr_at(SG, w, h, x0 + i, y0 + j); }
+  gm *= (1.0f / 64.0f); float gr = gs * (1.0f / 64.0f) * a.f[F_DCTRG];   
+  float tb[64], pb[64], sb[64];
+  float kn = a.f[F_DCTK], beta = a.f[F_DCTB], low = a.f[F_DCTLOW], wblk = 1.0f, sc = 1.0f;
+  for (int c = 0; c < 3; ++c) {
+    GP const float* T = arena + a.i[I_A] + c * px; GP const float* P1 = arena + a.i[I_B] + c * px; GP const float* P2 = arena + a.i[I_C] + c * px;
+    for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) { tb[j * 8 + i] = nr_at(T, w, h, x0 + i, y0 + j); pb[j * 8 + i] = nr_at(P1, w, h, x0 + i, y0 + j) + nr_at(P2, w, h, x0 + i, y0 + j); }
+    nr_dct8(tb, sb, 0); nr_dct8(pb, sb, 0);
+    if (c == 0) sc = NR_CURVE_AT(pb[0] * 0.125f * 0.57735027f);   /* block mean luma (DC / 8) */
+    float amt = a.f[F_AMT + c], nf = gm * sc, rn = 0.0f, sn = 0.0f, pr = a.f[F_DCTR];
+    if (a.f[F_DCTRA] > 0.0f) {   /* pilot residual noise: with P = S + Np (Np a smoothed copy of the noise N), E (T - P)^2 = s^2 - E Np^2 where no signal was lost */
+      float dd = 0.0f, ss = 0.0f;
+      for (int v = 0; v < 8; ++v) for (int u = 0; u < 8; ++u) { if ((float)(u + v) < low) continue; float sk = a.f[F_DCTS + c * 36 + NR_DCT_TRI(u, v)] * nf, e = tb[v * 8 + u] - pb[v * 8 + u]; dd += e * e; ss += sk * sk; }
+      float rb = ss > 0.0f ? 1.0f - dd / ss : 0.0f; pr += a.f[F_DCTRA] * (rb > 0.0f ? rb : 0.0f);
+    }
+    pr *= fmaxf(0.0f, 1.0f - gr);   /* clear structure: trust the pilot coefficients as they are */
+    for (int v = 0; v < 8; ++v) for (int u = 0; u < 8; ++u) {
+      int k = v * 8 + u;
+      if ((float)(u + v) < low) { tb[k] = pb[k]; continue; }
+      float sk = a.f[F_DCTS + c * 36 + NR_DCT_TRI(u, v)] * nf, s2 = sk * sk;
+      float p2 = fmaxf(0.0f, pb[k] * pb[k] - pr * s2), gk = p2 / (p2 + kn * beta * beta * s2 + 1e-20f);
+      gk = gk + (1.0f - amt) * (1.0f - gk);
+      tb[k] = gk * (pb[k] + beta * (tb[k] - pb[k]));
+      rn += gk * gk * s2; sn += s2;
+    }
+    if (c == 0) wblk = 1.0f / (rn + 0.001f * sn + 1e-20f);   /* luma residual noise power decides the block weight (all channels) */
+    nr_dct8(tb, sb, 1);
+    GP float* acc = arena + a.i[I_L] + c * px;
+    for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) {
+      int xx = x0 + i, yy = y0 + j; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+      acc[yy * w + xx] += wblk * kw[i] * kw[j] * tb[j * 8 + i];
+    }
+  }
+  for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) {
+    int xx = x0 + i, yy = y0 + j; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+    arena[a.i[I_S] + yy * w + xx] += wblk * kw[i] * kw[j];
+  }
+NR_END
+
 /* ---- 8) output: raw I_A, filtered I_B (+ residual I_C when I_HASB), mask I_M. grid = core region */
 NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
   int ew = a.i[I_EW], px = ew * a.i[I_EH], i = (y + a.i[I_OY]) * ew + (x + a.i[I_OX]);

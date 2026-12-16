@@ -12,7 +12,7 @@
 #include "nr_kernels_src.inc"   // static const char kKernelSrc[] (빌드 시 nr_kargs.h + nr_kernels.h 로 생성)
 namespace nr {
 namespace {
-const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish", "k_wien2", "k_mvpred" };
+const char* kNames[K_COUNT] = { "k_load", "k_stats", "k_statfin", "k_dust", "k_ds", "k_mec", "k_mef", "k_temporal", "k_blur", "k_sub", "k_shrink", "k_struct", "k_nlm", "k_finish", "k_wien2", "k_mvpred", "k_dctw" };
 std::mutex gMtx;
 std::map<std::pair<cl_context, cl_device_id>, cl_program> gProgs;
 std::map<cl_context, FreeList<cl_mem>> gFree; std::map<cl_mem, size_t> gSize;   // 캐시 정책: nr_bufcache.h

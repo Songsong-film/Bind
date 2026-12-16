@@ -12,7 +12,7 @@
 namespace nr {
 namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
-const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred };
+const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred, k_dctw };
 
 struct HostPool {   // 큰 버퍼 재사용 (정책: nr_bufcache.h)
   std::mutex m; FreeList<float*> cache; std::map<float*, size_t> sizes;
