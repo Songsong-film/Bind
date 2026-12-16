@@ -56,6 +56,8 @@ jobs:
           NR_BENCH_CHECK=1 ./nr_bench
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_texture_test tests/nr_texture_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           NR_TEX_CHECK=1 ./nr_texture_test
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_noiseview_test tests/nr_noiseview_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_noiseview_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_cpu.cpp src/nr_pipeline.cpp   # 실촬영 평가 도구: 컴파일만 확인 (데이터는 tools/fetch_real_noise.py 로 받아 수동 실행)
 
   # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)
@@ -84,7 +86,10 @@ jobs:
           # 기본 설정과, 시간 필터 없는 단일 프레임(정지 이미지 경로)을 모두 검사한다. 불일치면 bind_cli 가 종료 코드 7 로 실패한다.
           ./bind_cli --frames $F --center-index 2 --out out_video.rimg --backend opencl --compare cpu --profile auto quality=1 | tee parity.log
           ./bind_cli --frames frames/f2.rimg --center-index 0 --out out_still.rimg --backend opencl --compare cpu --profile auto quality=1 | tee -a parity.log
-          test "$(grep -c 'COMPARE opencl vs cpu.* OK' parity.log)" = 2
+          # 채널 노이즈 보기(View 7 = Y | Cr | Cb 세 패널, 입력 기준 / 결과 기준)도 같은 커널이어야 한다
+          ./bind_cli --frames $F --center-index 2 --out out_nv.rimg --backend opencl --compare cpu --profile auto quality=1 view=7 | tee -a parity.log
+          ./bind_cli --frames $F --center-index 2 --out out_nv2.rimg --backend opencl --compare cpu --profile auto quality=1 view=5 nvSrc=1 | tee -a parity.log
+          test "$(grep -c 'COMPARE opencl vs cpu.* OK' parity.log)" = 4
 
   # ------------------------------------------------------------------ Windows: CUDA + OpenCL, Inno Setup 설치 프로그램
   windows:

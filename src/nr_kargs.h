@@ -108,6 +108,13 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DCTR 180   /* DCT Wiener: expected residual noise power of the pilot (fraction of s_k^2), subtracted from P_k^2 before the gain */
 #define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
 #define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */
+/* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
+#define I_NVSRC I_FIRST   /* 0 = input frame, 1 = result after NR */
+#define I_NVPW I_STEP     /* panels: width of the first two panels (output px). The third takes the rest */
+#define I_NVX0 I_SEARCH   /* panels: left edge of the source strip (image coords) */
+#define I_NVLBL I_RAD     /* label pixel size (0 = no label) */
+#define F_NVG F_INV       /* display gain per channel (Y, Cr, Cb): contrast / noise sigma of that channel (3) */
+#define NR_NVR 8          /* local mean window: 9 x 9 samples, 2 px apart (+-8 px) */
 #define NR_DCT_TRI(u, v) ((u) <= (v) ? (u) * 8 - ((u) * ((u) - 1)) / 2 + (v) - (u) : (v) * 8 - ((v) * ((v) - 1)) / 2 + (u) - (v))
 
 /* kernel ids (order must match name tables) */

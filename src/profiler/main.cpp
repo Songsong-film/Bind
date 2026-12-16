@@ -38,14 +38,15 @@ struct UI {                      // 사용자 설정 (플러그인의 단순화�
 };
 struct App {
   std::string dir; UI ui; KV base; FrameF center; std::vector<FrameF> crops; int ci = 0, cropX = 0, cropY = 0, maxT = 0;
-  Tex texFrame, texHeat, texPrev; int dsFactor = 1;
+  Tex texFrame, texHeat, texPrev, texPan[3]; int dsFactor = 1;
+  bool showPanels = true; int panelSrc = 0; float panelGain = 100.f;   // Y / Cr / Cb 노이즈 패널 (Neat Video 프로파일 창의 Enhanced 패널처럼): 대상 0 입력 / 1 디노이즈, 대비(%)
   std::vector<float> nmap; int ncw = 0, nch = 0; float nvmax = 0, frameSigma = 0;
   float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }; bool hasProfile = false, profTemporal = false; std::vector<int> used; std::string msg;
   float zoom = 1.f, panX = 0, panY = 0; bool fitted = false; int tool = 0, viewMode = 2; bool showMap = true, showSamples = true; float mapAlpha = 0.55f, split = 0.5f;
   int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; int prev[4] = { 0, 0, 0, 0 };
   // 미리보기 작업자
   std::mutex m; std::condition_variable cv; bool have = false, quit = false; std::chrono::steady_clock::time_point stamp; KV pendSt; int pendRect[4] = { 0, 0, 0, 0 };
-  bool resReady = false; std::vector<uint8_t> resDen, resRem; int resW = 0, resH = 0; float nBefore = 0, nAfter = 0; std::atomic<bool> busy{ false }; std::string resErr;
+  bool resReady = false; std::vector<uint8_t> resDen, resRem, resPan[2][3]; int resW = 0, resH = 0, panW = 0, panH = 0, panRect[4] = { 0, 0, 0, 0 }; bool panOk = false; float nBefore = 0, nAfter = 0; std::atomic<bool> busy{ false }; std::string resErr;
   std::thread worker;
 };
 
@@ -68,7 +69,7 @@ static void from_kv(App& a, const KV& kv) {
 }
 
 static void request_preview(App& a) {
-  std::lock_guard<std::mutex> g(a.m); a.pendSt = to_kv(a, false); std::memcpy(a.pendRect, a.prev, sizeof(a.prev)); a.have = true; a.stamp = std::chrono::steady_clock::now(); a.cv.notify_all();
+  std::lock_guard<std::mutex> g(a.m); a.pendSt = to_kv(a, false); { char b[32]; std::snprintf(b, sizeof b, "%.6g", a.panelGain); a.pendSt["nvGain"] = b; } std::memcpy(a.pendRect, a.prev, sizeof(a.prev)); a.have = true; a.stamp = std::chrono::steady_clock::now(); a.cv.notify_all();
 }
 static void worker_main(App* ap) {
   App& a = *ap;
@@ -87,7 +88,11 @@ static void worker_main(App* ap) {
         float v = ch == 3 ? 1.f : 0.5f + 8.f * (o - d); rem[((size_t)y * w + x) * 4 + ch] = (uint8_t)(std::min(1.f, std::max(0.f, v)) * 255.f + 0.5f); }
       nb = noise_sigma_rect(c, gm, r[0] - a.cropX, r[1] - a.cropY, r[2] - a.cropX, r[3] - a.cropY); na = noise_sigma_rect(out, gm, 0, 0, w, h);
     }
-    lk.lock(); a.resReady = ok; a.resErr = err; a.resDen.swap(den); a.resRem.swap(rem); a.resW = out.w; a.resH = out.h; a.nBefore = nb; a.nAfter = na; a.busy = false;
+    // Y / Cr / Cb 패널: 같은 미리보기 영역을 입력 프레임과 디노이즈 결과에서 각각 (플러그인 View 의 채널 노이즈 보기와 같은 커널)
+    std::vector<uint8_t> pan[2][3]; bool pok = false;
+    if (ok) { std::string e2; pok = channel_views(st, a.center, 0, 0, r[0], r[1], r[2], r[3], pan[0], e2) && channel_views(st, out, r[0], r[1], r[0], r[1], r[2], r[3], pan[1], e2); if (!pok) err = e2; }
+    lk.lock(); if (pok) { for (int s2 = 0; s2 < 2; ++s2) for (int k = 0; k < 3; ++k) a.resPan[s2][k].swap(pan[s2][k]); a.panW = r[2] - r[0]; a.panH = r[3] - r[1]; std::memcpy(a.panRect, r, sizeof r); } a.panOk = pok;
+    a.resReady = ok; a.resErr = err; a.resDen.swap(den); a.resRem.swap(rem); a.resW = out.w; a.resH = out.h; a.nBefore = nb; a.nAfter = na; a.busy = false;
   }
 }
 
@@ -163,7 +168,9 @@ int main(int argc, char** argv) {
 
   while (!glfwWindowShouldClose(win)) {
     glfwPollEvents(); ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplGlfw_NewFrame(); ImGui::NewFrame();
-    { std::lock_guard<std::mutex> g(a.m); if (a.resReady && a.resW > 0) { upload(a.texPrev, (a.viewMode == 4 ? a.resRem : a.resDen).data(), a.resW, a.resH, true); a.resReady = false; } }
+    { std::lock_guard<std::mutex> g(a.m); if (a.resReady && a.resW > 0) { upload(a.texPrev, (a.viewMode == 4 ? a.resRem : a.resDen).data(), a.resW, a.resH, true);
+        if (a.panOk) for (int k = 0; k < 3; ++k) upload(a.texPan[k], a.resPan[a.panelSrc][k].data(), a.panW, a.panH, true);
+        a.resReady = false; } }
     const ImGuiViewport* vp = ImGui::GetMainViewport(); ImGui::SetNextWindowPos(vp->WorkPos); ImGui::SetNextWindowSize(vp->WorkSize);
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar);
     const float panelW = 400.f * std::max(1.f, sx), footer = 44.f * std::max(1.f, sx); ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -171,7 +178,9 @@ int main(int argc, char** argv) {
 
     // ---------------- 좌: 뷰어
     ImGui::BeginChild("viewer", ImVec2(avail.x - panelW - 8, avail.y - footer), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    { ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail(); ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
+    { ImVec2 p0 = ImGui::GetCursorScreenPos(), sz = ImGui::GetContentRegionAvail();
+      const float gap = 6.f * std::max(1.f, sx), stripH = a.showPanels ? std::floor(sz.y * 0.36f) : 0.f; const ImVec2 full = sz; sz.y -= stripH + (a.showPanels ? gap : 0.f);   // 아래쪽: Y / Cr / Cb 패널
+      ImVec2 p1(p0.x + sz.x, p0.y + sz.y);
       ImGui::InvisibleButton("canvas", sz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
       bool hov = ImGui::IsItemHovered(); ImDrawList* dl = ImGui::GetWindowDrawList(); dl->PushClipRect(p0, p1, true);
       if (!a.fitted) { a.zoom = std::min(sz.x / a.center.w, sz.y / a.center.h); a.panX = (sz.x - a.center.w * a.zoom) * 0.5f; a.panY = (sz.y - a.center.h * a.zoom) * 0.5f; a.fitted = true; }
@@ -190,18 +199,37 @@ int main(int argc, char** argv) {
       if (a.showMap) dl->AddImage(tid(a.texHeat), toScr(0, 0), toScr((float)a.ncw * 32, (float)a.nch * 32), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, (int)(a.mapAlpha * 255)));
       if (a.showSamples) for (size_t i = 0; i + 1 < a.used.size(); i += 2) dl->AddRect(toScr((float)a.used[i], (float)a.used[i + 1]), toScr((float)a.used[i] + 128, (float)a.used[i + 1] + 128), IM_COL32(60, 255, 90, 220));
       dl->AddRect(toScr((float)a.cropX, (float)a.cropY), toScr((float)(a.cropX + a.crops[0].w), (float)(a.cropY + a.crops[0].h)), IM_COL32(255, 255, 255, 70));
-      if (a.hasRoi) dl->AddRect(toScr((float)std::min(a.roi[0], a.roi[2]), (float)std::min(a.roi[1], a.roi[3])), toScr((float)std::max(a.roi[0], a.roi[2]), (float)std::max(a.roi[1], a.roi[3])), IM_COL32(80, 200, 255, 255), 0, 0, 2.f);
       // 미리보기 영역: 보기 모드에 따라 디노이즈/노이즈 제거분을 덮어 그림
       ImVec2 a0 = toScr((float)a.prev[0], (float)a.prev[1]), a1 = toScr((float)a.prev[2], (float)a.prev[3]);
       if (a.viewMode >= 2 && a.texPrev.id) {
         if (a.viewMode == 3) { float sx2 = a0.x + (a1.x - a0.x) * a.split; dl->AddImage(tid(a.texPrev), ImVec2(sx2, a0.y), a1, ImVec2(a.split, 0), ImVec2(1, 1)); dl->AddLine(ImVec2(sx2, a0.y), ImVec2(sx2, a1.y), IM_COL32(255, 255, 255, 255), 2.f); }
         else dl->AddImage(tid(a.texPrev), a0, a1); }
       dl->AddRect(a0, a1, IM_COL32(255, 210, 60, 255), 0, 0, 2.f);
+      if (a.hasRoi) dl->AddRect(toScr((float)std::min(a.roi[0], a.roi[2]), (float)std::min(a.roi[1], a.roi[3])), toScr((float)std::max(a.roi[0], a.roi[2]), (float)std::max(a.roi[1], a.roi[3])), IM_COL32(80, 200, 255, 255), 0, 0, 2.f);   // 미리보기 위에 그려 가려지지 않게
       if (a.busy) dl->AddText(ImVec2(a0.x + 6, a0.y + 4), IM_COL32(255, 255, 0, 255), "updating preview...");
       dl->PopClipRect();
       ImVec2 q = toImg(mp); char sb[128]; std::snprintf(sb, sizeof sb, "%d%%   (%d, %d)", (int)(a.zoom * 100), (int)q.x, (int)q.y); dl->AddText(ImVec2(p0.x + 8, p1.y - 22), IM_COL32(255, 255, 255, 230), sb);
       // 히트맵 범례
-      if (a.showMap) { char lb[96]; std::snprintf(lb, sizeof lb, "noise map: blue = 0   red = %.2f%%", a.nvmax * 100.f); dl->AddText(ImVec2(p0.x + 8, p0.y + 6), IM_COL32(255, 255, 255, 230), lb); } }
+      if (a.showMap) { char lb[96]; std::snprintf(lb, sizeof lb, "noise map: blue = 0   red = %.2f%%", a.nvmax * 100.f); dl->AddText(ImVec2(p0.x + 8, p0.y + 6), IM_COL32(255, 255, 255, 230), lb); }
+      // Y / Cr / Cb 노이즈 패널: 미리보기 영역(노란 상자)을 1:1 에 가깝게, 패널 비율에 맞춰 가운데를 잘라 보여 준다. 분석 영역(파랑)과 프로파일 표본(초록)을 같은 위치에 그린다
+      if (a.showPanels) {
+        const float pw = std::floor((full.x - 2 * gap) / 3.f), py0 = p1.y + gap; static const char* names[3] = { "Y Enhanced", "Cr Enhanced", "Cb Enhanced" };
+        for (int k = 0; k < 3; ++k) {
+          ImVec2 q0(p0.x + k * (pw + gap), py0), q1(q0.x + pw, py0 + stripH); dl->AddRectFilled(q0, q1, IM_COL32(20, 20, 20, 255));
+          if (a.texPan[k].id && a.panW > 0 && a.panH > 0) {
+            float ia = (float)a.panW / a.panH, pa = pw / std::max(1.f, stripH), u0 = 0, v0 = 0, uw = 1, vh = 1;
+            if (ia > pa) { uw = pa / ia; u0 = (1 - uw) * 0.5f; } else { vh = ia / pa; v0 = (1 - vh) * 0.5f; }
+            dl->PushClipRect(q0, q1, true); dl->AddImage(tid(a.texPan[k]), q0, q1, ImVec2(u0, v0), ImVec2(u0 + uw, v0 + vh));
+            auto toPan = [&](float x, float y) { return ImVec2(q0.x + ((x - a.panRect[0]) / a.panW - u0) / uw * pw, q0.y + ((y - a.panRect[1]) / a.panH - v0) / vh * stripH); };
+            if (a.showSamples) for (size_t i = 0; i + 1 < a.used.size(); i += 2) dl->AddRect(toPan((float)a.used[i], (float)a.used[i + 1]), toPan((float)a.used[i] + 128, (float)a.used[i + 1] + 128), IM_COL32(60, 255, 90, 200), 0, 0, 2.f);
+            if (a.hasRoi) dl->AddRect(toPan((float)std::min(a.roi[0], a.roi[2]), (float)std::min(a.roi[1], a.roi[3])), toPan((float)std::max(a.roi[0], a.roi[2]), (float)std::max(a.roi[1], a.roi[3])), IM_COL32(220, 220, 220, 255), 0, 0, 3.f);
+            dl->PopClipRect();
+          }
+          ImVec2 ts = ImGui::CalcTextSize(names[k]); ImVec2 tp(q1.x - ts.x - 8, q1.y - ts.y - 6);
+          dl->AddText(ImVec2(tp.x + 1, tp.y + 1), IM_COL32(0, 0, 0, 255), names[k]); dl->AddText(tp, IM_COL32(255, 255, 255, 255), names[k]);
+        }
+        char lb[96]; std::snprintf(lb, sizeof lb, "%s - yellow preview area", a.panelSrc == 0 ? "Input" : "Denoised"); dl->AddText(ImVec2(p0.x + 8, py0 + 4), IM_COL32(255, 255, 255, 200), lb);
+      } }
     ImGui::EndChild();
     ImGui::SameLine();
 
@@ -223,6 +251,13 @@ int main(int argc, char** argv) {
       }
       float bars[kBands]; for (int b = 0; b < kBands; ++b) bars[b] = P.sigma[0][b] * 100.f;
       ImGui::Text("Luma noise by detail size (fine -> coarse, %%)"); ImGui::PlotHistogram("##bands", bars, kBands, 0, nullptr, 0.f, FLT_MAX, ImVec2(-1, 64 * std::max(1.f, sx)));
+      { // YCbCr(BT.709) 채널별 노이즈 (디테일 크기별). 프로파일의 반대색 채널 노이즈를 Y, Cr, Cb 로 환산한다. 세 채널이 같은 눈금
+        float yc[3][kBands], tot[3], mx = 1e-6f; for (int b = 0; b < kBands; ++b) { float o[3] = { P.sigma[0][b], P.sigma[1][b], P.sigma[2][b] }, r[3]; ycrcb_sigma(o, r); for (int k = 0; k < 3; ++k) { yc[k][b] = r[k] * 100.f; mx = std::max(mx, yc[k][b]); } }
+        ycrcb_sigma(P.sig0, tot); static const char* nm2[3] = { "Y ", "Cr", "Cb" }; static const ImU32 col[3] = { IM_COL32(210, 210, 210, 255), IM_COL32(235, 110, 120, 255), IM_COL32(130, 140, 240, 255) };
+        ImGui::Text("YCbCr noise by detail size (fine -> coarse, %%)");
+        for (int k = 0; k < 3; ++k) { char ov[48]; std::snprintf(ov, sizeof ov, "%s total %.2f%%", nm2[k], tot[k] * 100.f); ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col[k]);
+          ImGui::PlotHistogram((std::string("##ycc") + nm2[k]).c_str(), yc[k], kBands, 0, ov, 0.f, mx * 1.1f, ImVec2(-1, 34 * std::max(1.f, sx))); ImGui::PopStyleColor(); }
+      }
       float cvv[8]; for (int i = 0; i < 8; ++i) cvv[i] = P.curve[i] > 0 ? P.curve[i] : 1.f;
       ImGui::Text("Noise vs brightness (dark -> bright)"); ImGui::PlotLines("##curve", cvv, 8, 0, nullptr, 0.f, 2.5f, ImVec2(-1, 56 * std::max(1.f, sx)));
     }
@@ -241,6 +276,10 @@ int main(int argc, char** argv) {
       int v = a.viewMode == 4 ? 3 : (a.viewMode >= 2 ? a.viewMode - 1 : 0); const char* items[] = { "Original", "Denoised", "Before | After", "Removed noise (x8)" };
       if (ImGui::Combo("Preview", &v, items, 4)) { a.viewMode = v == 0 ? 1 : (v == 3 ? 4 : v + 1); std::lock_guard<std::mutex> g(a.m); if (a.resW > 0) { upload(a.texPrev, (a.viewMode == 4 ? a.resRem : a.resDen).data(), a.resW, a.resH, true); } }
       if (a.viewMode == 3) ImGui::SliderFloat("Split", &a.split, 0.f, 1.f, "%.2f");
+      ImGui::Checkbox("Y / Cr / Cb noise panels", &a.showPanels);
+      if (a.showPanels) { const char* ps[] = { "Input", "Denoised" };
+        if (ImGui::Combo("Panel source", &a.panelSrc, ps, 2)) { std::lock_guard<std::mutex> g(a.m); if (a.panOk) for (int k = 0; k < 3; ++k) upload(a.texPan[k], a.resPan[a.panelSrc][k].data(), a.panW, a.panH, true); }
+        if (ImGui::SliderFloat("Panel contrast (%)", &a.panelGain, 25.f, 400.f, "%.0f")) changed = true; }
       ImGui::Checkbox("Noise map", &a.showMap); ImGui::SameLine(); ImGui::Checkbox("Profile samples", &a.showSamples); if (a.showMap) ImGui::SliderFloat("Map opacity", &a.mapAlpha, 0.f, 1.f, "%.2f");
       if (ImGui::Button("Fit")) a.fitted = false; ImGui::SameLine(); if (ImGui::Button("100%")) { a.zoom = 1.f; }
       { std::lock_guard<std::mutex> g(a.m); if (a.nBefore > 0) ImGui::Text("Preview noise: %.2f%% -> %.2f%%  (%.1f dB)", a.nBefore * 100.f, a.nAfter * 100.f, 20.f * std::log10(a.nBefore / std::max(a.nAfter, 1e-6f))); if (!a.resErr.empty()) ImGui::TextWrapped("%s", a.resErr.c_str()); }

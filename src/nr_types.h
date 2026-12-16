@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <vector>
+#include "nr_kargs.h"   // NR_NVR
 namespace nr {
 constexpr int kBands = 5;                 // High, Mid, Low, VeryLow, UltraLow
 constexpr int kMaxR = 6;                  // 시간 필터 최대 반경
@@ -23,7 +24,11 @@ struct Params {
   float sAmtBC[kBands];          // 색차 채널의 대역별 제거량 (색 얼룩은 거친 대역에 몰려 있고, 색 디테일 손실은 눈에 덜 띈다)
   int   sharpen, noOver; float shB[3], shC[3];
   int   mixOn; float mix, mixC[3];
-  int   view;                    // 0 결과, 1 원본, 2 제거된 노이즈, 3 시간필터 마스크
+  int   view;                    // 0 결과, 1 원본, 2 제거된 노이즈, 3 시간필터 마스크, 4 Y / 5 Cr / 6 Cb 노이즈 강조, 7 Y|Cr|Cb 세 패널
+  int   nvSrc;                   // 채널 노이즈 보기(view 4..7)의 대상: 0 입력 프레임(노이즈 처리를 건너뛰어 빠름), 1 노이즈 리덕션 결과
+  float nvGain;                  // 채널 노이즈 보기 대비 배율 (1 = 노이즈 표준편차를 화면 밝기 0.12 로)
+  float nvPos;                   // 세 패널 보기: 패널에 보여 줄 세로 띠의 가로 위치 (0 왼쪽 .. 1 오른쪽)
+  int   nvLabel;                 // 채널 노이즈 보기에 Y / Cr / Cb 글자 표시 (프로파일러 창은 자체 글자를 쓰므로 0)
   float curve[8];                // 밝기(루마 0..1, 8점)별 노이즈 배율. 0이면 모두 1로 간주
   float detail;                  // 디테일 보호 0..1 (구조가 뚜렷한 곳은 수축을 줄임)
   int   motionRange;             // 모션 탐색 범위(px): 0=끔, 8/16/32
@@ -86,8 +91,17 @@ inline int mv_radius_coarse(const Params& P) { return (P.motionRange + 3) / 4; }
 // 출력 한 픽셀이 읽는 입력 범위(픽셀). 단계별 반경의 합: 시간 필터(패치 + 탐색 + 모션 벡터) + NLM(패치 + 탐색) + 웨이블릿.
 // 웨이블릿 L 레벨: 블러 사슬 2*(2^L - 1) + 가장 거친 레벨의 수축 창 rad * 2^(L-1) + 국소 SNR 창 3.
 // (이전 버전의 고정값 66 은 가장 거친 레벨의 수축 창을 빠뜨려 타일 경계에서 아주 작은 차이가 생길 수 있었다)
+// 노이즈 프로파일(반대색 공간 Y,c1,c2 의 독립 노이즈 표준편차) -> BT.709 Y, Cr, Cb 노이즈 표준편차 (채널 노이즈 보기의 대비, 프로파일러 그래프)
+inline void ycrcb_sigma(const float opp[3], float out[3]) {
+  const double A[3][3] = { { 0.57735027, 0.70710678, 0.40824829 }, { 0.57735027, 0.0, -0.81649658 }, { 0.57735027, -0.70710678, 0.40824829 } };   // rgb = A * (y, c1, c2) (nr_ycc2rgb)
+  const double Yw[3] = { 0.2126, 0.7152, 0.0722 };
+  double rows[3][3]; for (int k = 0; k < 3; ++k) { rows[0][k] = Yw[k]; rows[1][k] = ((k == 0 ? 1.0 : 0.0) - Yw[k]) / 1.5748; rows[2][k] = ((k == 2 ? 1.0 : 0.0) - Yw[k]) / 1.8556; }
+  for (int r = 0; r < 3; ++r) { double v = 0; for (int c = 0; c < 3; ++c) { double t = 0; for (int k = 0; k < 3; ++k) t += rows[r][k] * A[k][c]; v += t * t * (double)opp[c] * opp[c]; } out[r] = (float)std::sqrt(v); }
+}
+inline bool noise_view_only(const Params& P) { return P.view >= 4 && P.nvSrc == 0; }   // 입력 프레임의 채널 노이즈 보기: 노이즈 처리 단계를 모두 건너뛴다
 inline int halo_for(const Params& P) {
-  int h = 0;
+  if (noise_view_only(P)) return NR_NVR + 2;
+  int h = P.view >= 4 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
   if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0); if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }

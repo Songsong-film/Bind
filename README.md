@@ -16,7 +16,8 @@ Temporal Frames (+/-)          2
 Preserve Detail (%)           50
 Sharpen (%)                    0
 Blend Original (%)             0
-View                    Result / Original / Removed Noise / Temporal Mask
+View                    Result / Original / Removed Noise / Temporal Mask / Y·Cr·Cb Noise (Enhanced) / Y | Cr | Cb Noise Panels
+▸ Channel Noise View (접힘): Noise View Source · Noise View Contrast · Panels: Strip Position
 ▸ Advanced (접힘): Quality(Fast/Balanced/High) · Input Gamma · Noise Level Adjust · Generic Noise · Motion Range · Coarse Noise · Flicker · Repeated Frames · Dust and Scratches · Tile Memory
 ```
 이전의 약 45개 파라미터(채널×5밴드 레벨/양 등)는 위 항목으로 정리했습니다. 세밀한 값은 내부에서 자동 결정됩니다.
@@ -33,6 +34,18 @@ OpenFX 플러그인은 호스트 안에 임의의 창을 넣을 수 없어서, *
 3. **Apply** 를 누르면 창이 닫히면서 프로파일과 설정이 플러그인 파라미터에 바로 들어갑니다. (프로파일러 창이 열려 있는 동안 Resolve 는 기다립니다. Cancel 이나 창 닫기는 아무것도 바꾸지 않습니다.)
 - **Quick Auto Profile**: 창 없이 현재 프레임에서 바로 프로파일 생성.
 - 프로파일러의 미리보기는 CPU로 계산하므로 작은 박스(기본 512px)로 제한됩니다. 시간 필터 미리보기는 프레임 중앙 1920×1080 영역(흰 테두리) 안에서만 가능합니다.
+
+## 다음 버전(미출시) 업데이트: YCbCr 채널별 노이즈 보기
+Neat Video 프로파일 창의 Y / Cr / Cb Enhanced 패널처럼, 채널마다 노이즈만 대비를 키워 볼 수 있습니다.
+- **플러그인 View** (Resolve 뷰어에서 바로): `Y Noise (Enhanced)`, `Cr Noise (Enhanced)`, `Cb Noise (Enhanced)`, `Y | Cr | Cb Noise Panels`.
+  - 채널은 BT.709 YCbCr 입니다. Y 는 회색, Cr 은 빨강, Cb 는 파랑 계열로 칠하고 오른쪽 아래에 `Y` / `Cr` / `Cb` 를 표시합니다.
+  - 강조 방식: 화소값에서 주변 평균(±8px)을 뺀 편차(대부분 노이즈)를 `대비 / 그 채널의 프로파일 노이즈` 배로 키웁니다. 노이즈 크기가 화면에서 비슷하게 보이도록 프로파일로 맞추고, 에지는 부드럽게 제한해 하얗게 터지지 않게 했습니다. 주변 평균은 남겨 그림을 알아볼 수 있습니다.
+  - **세 패널**: 출력을 셋으로 나눠, 원본의 같은 세로 띠(폭 1/3)를 Y | Cr | Cb 로 나란히 보여 줍니다. 띠 위치는 `Panels: Strip Position (%)`(0 왼쪽, 50 가운데, 100 오른쪽).
+  - `Noise View Source`: **Input**(기본, 노이즈 처리를 건너뛰어 빠름: 이웃 프레임도 읽지 않음) / **Result**(노이즈 리덕션 결과에 남은 노이즈. 같은 대비라 Input 과 바로 비교됨).
+  - `Noise View Contrast (%)`: 강조 배율(기본 100 = 프로파일 노이즈 표준편차를 화면 밝기 0.12 로).
+  - CPU / CUDA / Metal / OpenCL 이 같은 커널(`k_finish`)을 쓰므로 결과가 같습니다(OpenCL 은 pocl 로 CPU 와 비교: 입력 기준 최대 차이 2e-5).
+- **노이즈 프로파일러 창**: 프레임 아래에 **Y / Cr / Cb Enhanced 패널** 3개(노란 미리보기 영역, 분석 영역과 프로파일 표본 상자 표시)와, 오른쪽에 **YCbCr 채널별·디테일 크기별 노이즈 그래프**를 추가했습니다. 패널 대상(Input / Denoised)과 대비를 고를 수 있습니다.
+- 검증: `tests/nr_noiseview_test.cpp`(CI). 평탄 회색 + 노이즈에서 밝기 유지, 색 구분, 세 패널 = 단일 보기, 타일 분할 무관, 글자 위치.
 
 ## 다음 버전(미출시) 업데이트: 8x8 DCT 위너 + 부분 노이즈 복원
 공간 단계의 마지막에 **방향을 구분하는 8x8 DCT 위너**를 넣었습니다(Balanced/High 에서 기본 켬, Fast 는 그대로). 지금까지의 NLM + 웨이블릿 결과를 "파일럿"으로 삼아, 시간 필터 결과를 겹치는 8x8 블록(Balanced 4px, High 2px 간격)으로 DCT 하고 계수마다 위너 이득을 곱합니다. 한 방향으로 이어지는 주름·결은 몇 개 계수에 에너지가 몰려 노이즈 위로 올라오므로, 등방성 웨이블릿보다 덜 지워집니다.

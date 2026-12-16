@@ -136,7 +136,12 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
   dD(ps, "detail", "Preserve Detail (%)", 50, 0, 100, nullptr);
   dD(ps, "sharpen", "Sharpen (%)", 0, 0, 200, nullptr);
   dD(ps, "blend", "Blend Original (%)", 0, 0, 100, nullptr);
-  dC(ps, "view", "View", 0, { "Result", "Original", "Removed Noise (x8)", "Temporal Mask" }, nullptr);
+  // View 4..7: YCbCr 채널별 노이즈 보기 (Neat Video 프로파일 창의 Y / Cr / Cb Enhanced 패널에 해당). 항목은 끝에만 추가한다(저장된 프로젝트의 값 유지)
+  dC(ps, "view", "View", 0, { "Result", "Original", "Removed Noise (x8)", "Temporal Mask", "Y Noise (Enhanced)", "Cr Noise (Enhanced)", "Cb Noise (Enhanced)", "Y | Cr | Cb Noise Panels" }, nullptr);
+  { OfxPropertySetHandle g = defP(ps, kOfxParamTypeGroup, "nvGroup", "Channel Noise View", nullptr); gProp->propSetInt(g, "OfxParamPropGroupOpen", 0, 0); }   // 접힌 상태
+  dC(ps, "nvSrc", "Noise View Source", 0, { "Input (before NR)", "Result (after NR)" }, "nvGroup");
+  dD(ps, "nvGain", "Noise View Contrast (%)", 100, 25, 400, "nvGroup");
+  dD(ps, "nvPos", "Panels: Strip Position (%)", 50, 0, 100, "nvGroup");
   // --- 고급 (접힘)
   { OfxPropertySetHandle g = defP(ps, kOfxParamTypeGroup, "adv", "Advanced", nullptr); gProp->propSetInt(g, "OfxParamPropGroupOpen", 0, 0); }   // 접힌 상태
   dC(ps, "quality", "Quality", 1, { "Fast", "Balanced", "High (slower)" }, "adv");
@@ -164,7 +169,7 @@ static OfxStatus createInstance(OfxImageEffectHandle eff) {
   gEff->clipGetHandle(eff, kOfxImageEffectSimpleSourceClipName, &i->src, nullptr);
   gEff->clipGetHandle(eff, kOfxImageEffectOutputClipName, &i->dst, nullptr);
   auto add = [&](const std::string& n) { OfxParamHandle h = nullptr; gParam->paramGetHandle(i->ps, n.c_str(), &h, nullptr); i->p[n] = h; };
-  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "tileMB", "hasProfile", "profTemporal" }) add(n);
+  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "tileMB", "hasProfile", "profTemporal" }) add(n);
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) add("prof_" + std::to_string(c) + "_" + std::to_string(b));
   for (int k = 0; k < 8; ++k) add("curve_" + std::to_string(k));
   OfxPropertySetHandle p; gEff->getPropertySet(eff, &p); gProp->propSetPointer(p, kOfxPropInstanceData, 0, i);
@@ -182,6 +187,7 @@ static nr::KV current_settings(Inst* i, double t) {
   nr::KV kv; auto num = [&](const char* k, double v) { char b[64]; std::snprintf(b, sizeof b, "%.8g", v); kv[k] = b; };
   num("gamma", gI(i, "gammaMode", t)); num("lumaNR", gD(i, "lumaNR", t)); num("chromaNR", gD(i, "chromaNR", t)); num("temporal", gI(i, "temporal", t));
   num("detail", gD(i, "detail", t)); num("sharpen", gD(i, "sharpen", t)); num("blend", gD(i, "blend", t)); num("view", gI(i, "view", t));
+  num("nvSrc", gI(i, "nvSrc", t)); num("nvGain", gD(i, "nvGain", t)); num("nvPos", gD(i, "nvPos", t));
   num("quality", gI(i, "quality", t)); num("motion", gI(i, "motion", t)); num("coarse", gD(i, "coarse", t)); num("flicker", gD(i, "flicker", t));
   num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("genericNoise", gD(i, "genericNoise", t));
   bool has = gI(i, "hasProfile", t) != 0 && gD(i, "prof_0_0", t) > 0.0; kv["hasProfile"] = has ? "1" : "0"; kv["profTemporal"] = (has && gI(i, "profTemporal", t)) ? "1" : "0";
@@ -264,7 +270,10 @@ static OfxStatus getROI(Inst* i, OfxPropertySetHandle in, OfxPropertySetHandle o
   for (int k = 0; k < 4; ++k) gProp->propGetDouble(in, kOfxImageEffectPropRegionOfInterest, k, &roi[k]);
   double rs[2] = { 1.0, 1.0 }; gProp->propGetDouble(in, kOfxImageEffectPropRenderScale, 0, &rs[0]); gProp->propGetDouble(in, kOfxImageEffectPropRenderScale, 1, &rs[1]);
   const double scale = std::max(1e-3, std::min(rs[0], rs[1]));
-  double h = nr::effective_halo(current_settings(i, t), scale) / scale;   // ROI 는 정규(canonical) 좌표
+  nr::KV kv = current_settings(i, t); double h = nr::effective_halo(kv, scale) / scale;   // ROI 는 정규(canonical) 좌표
+  if (nr::kv_d(kv, "view", 0) == 7) {   // 세 패널 보기: 출력 위치와 다른 원본 띠를 읽으므로 원본 가로 전체가 필요하다
+    OfxRectD rod; if (gEff->clipGetRegionOfDefinition(i->src, t, &rod) == kOfxStatOK) { roi[0] = std::min(roi[0], rod.x1); roi[2] = std::max(roi[2], rod.x2); }
+  }
   gProp->propSetDouble(out, "OfxImageClipPropRoI_Source", 0, roi[0] - h); gProp->propSetDouble(out, "OfxImageClipPropRoI_Source", 1, roi[1] - h);
   gProp->propSetDouble(out, "OfxImageClipPropRoI_Source", 2, roi[2] + h); gProp->propSetDouble(out, "OfxImageClipPropRoI_Source", 3, roi[3] + h);
   return kOfxStatOK;
