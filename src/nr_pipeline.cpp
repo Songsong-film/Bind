@@ -6,6 +6,7 @@
 #include <mutex>
 #include <random>
 #include <vector>
+#include <cmath>
 namespace nr {
 
 // ---------------------------------------------------------------- 노이즈 분포 보정
@@ -81,6 +82,19 @@ static NoiseCalib compute_calib(const Params& P) {
     for (int r = 1; r <= 8; ++r) K.gD0[r - 1] = n[r] ? (float)(s[r] / n[r]) : 0.1f;
     double mu = sa / std::max(1, na); K.gSD = (float)std::sqrt(std::max(1e-8, s2a / std::max(1, na) - mu * mu));
   }
+  { // 8x8 DCT 계수별 노이즈 표준편차 (k_dctw): 합성 노이즈 장을 겹치는 8x8 블록(간격 2)으로 DCT 해 계수마다 평균 제곱. (u,v) 와 (v,u) 는 평균해 36 개로 줄인다
+    float cs[64]; for (int u = 0; u < 8; ++u) for (int x = 0; x < 8; ++x) cs[u * 8 + x] = (u == 0 ? std::sqrt(1.f / 8) : std::sqrt(2.f / 8)) * std::cos((2 * x + 1) * u * 3.14159265358979f / 16.f);
+    for (int c = 0; c < 3; ++c) {
+      double acc[64] = {}; int nb = 0; float b[64], t[64];
+      for (int y = 0; y < S; y += 2) for (int x = 0; x < S; x += 2) {
+        for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) b[j * 8 + i] = A[c][wrap(y + j) * S + wrap(x + i)];
+        for (int r = 0; r < 8; ++r) for (int k = 0; k < 8; ++k) { float s2 = 0; for (int q = 0; q < 8; ++q) s2 += cs[k * 8 + q] * b[r * 8 + q]; t[r * 8 + k] = s2; }
+        for (int k = 0; k < 8; ++k) for (int cc = 0; cc < 8; ++cc) { float s2 = 0; for (int q = 0; q < 8; ++q) s2 += cs[k * 8 + q] * t[q * 8 + cc]; acc[k * 8 + cc] += (double)s2 * s2; }
+        ++nb;
+      }
+      for (int v = 0; v < 8; ++v) for (int u = v; u < 8; ++u) K.dctS[c][NR_DCT_TRI(u, v)] = (float)std::sqrt(0.5 * (acc[v * 8 + u] + acc[u * 8 + v]) / nb);
+    }
+  }
   return K;
 }
 NoiseCalib calibrate_noise(const Params& P) {
@@ -125,6 +139,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
   const int planes = 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
   const bool useME = P.motionRange > 0 && nNb > 0;
+  const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
 
   // 프레임 통계 영역 (이미지 단위, 타일과 무관)
@@ -242,6 +257,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW; }
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
+    if (dct) {                                                // DCT 위너의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
+      KArgs c = base(0); c.i[I_FIRST] = 0; c.i[I_A] = oT; c.i[I_L] = oCL; be.launch(K_DCTW, ew, eh, c, arena, arena, arena, arena);
+    }
     if (P.spatial || P.sharpen) {   // 국소 SNR 게이트: 디테일이 뚜렷한 곳은 공간 NR을 약하게
       KArgs st = base(0); st.i[I_A] = oT; st.i[I_G] = oG; st.i[I_S] = oS; st.f[F_SIGY] = P.sig0[0]; be.launch(K_STRUCT, ew, eh, st, arena, arena, arena, arena);
     }
@@ -285,6 +303,15 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         std::swap(curOff, nxtOff);                              // 다음 레벨 입력 = 이번 레벨의 저주파
       }
       resOff = curOff;
+      if (dct) {   // 8x8 DCT 위너: 파일럿 = 지금까지의 결과(accOff + resOff), 입력 = 시간 필터 결과(oCL). 누적은 oD(3) + 가중치 nxtOff(레벨 루프가 끝나 비어 있음, 1 평면), 구조 게이트 oS, 결과는 accOff 에 (resOff 를 뺀 값으로) 쓴다
+        KArgs d = base(0); d.i[I_A] = oCL; d.i[I_B] = accOff; d.i[I_C] = resOff; d.i[I_G] = oG; d.i[I_L] = oD; d.i[I_S] = nxtOff; d.i[I_M] = oS;
+        d.i[I_FIRST] = 1; be.launch(K_DCTW, ew, eh, d, arena, arena, arena, arena);
+        const int st = P.dctStep; d.i[I_FIRST] = 2; d.i[I_STEP] = st;
+        d.f[F_DCTK] = P.dctK; d.f[F_DCTB] = P.dctBeta; d.f[F_DCTLOW] = P.dctLow; d.f[F_DCTR] = P.dctR; d.f[F_DCTRA] = P.dctRA; d.f[F_DCTRG] = P.dctRG;
+        for (int c = 0; c < 3; ++c) { d.f[F_AMT + c] = std::min(1.f, P.sAmtC[c]); for (int k = 0; k < 36; ++k) d.f[F_DCTS + c * 36 + k] = K.dctS[c][k]; }
+        for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy; be.launch(K_DCTW, (ew + 15) / 8, (eh + 15) / 8, d, arena, arena, arena, arena); }
+        d.i[I_FIRST] = 3; be.launch(K_DCTW, ew, eh, d, arena, arena, arena, arena);
+      }
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
     f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; f.i[I_VIEW] = P.view;

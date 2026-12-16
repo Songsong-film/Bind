@@ -9,6 +9,7 @@ namespace nr {
 // 설정 키: gamma(0/1) lumaNR chromaNR (%) temporal(0..6) detail(%) sharpen(%) blend(%) quality(0 Fast/1 Balanced/2 High)
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
+//          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
 //          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..3)
 //          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats)
 // 거친 대역 σ 상한(공간 추정 프로파일 전용): 질감/큰 구조(커튼 주름 등)가 평탄 영역 측정에 섞이면 거친 대역 σ가 화이트 노이즈 이론값보다
@@ -62,8 +63,11 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 기본 벡터로 쓴다(정지 장면의 0 벡터 자리). 노이즈만 있는 평탄부는 블록 SAD 로 벡터를 못 정해 패닝에서도 0 벡터로 평균하며 저주파가 번졌다. 일치하는 벡터가 없으면 0 이라 정지 장면은 그대로.
   P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
+  // 8x8 DCT 위너(dctw): NLM + 웨이블릿 결과를 파일럿으로 삼아, 시간 필터 결과를 겹치는 8x8 DCT 계수마다 위너 이득으로 다시 거른다(Balanced 4px, High 2px 간격).
+  P.dctw = quality >= 1 ? (float)kv_d(kv, "dctw", 1) : 0.f; P.dctK = (float)kv_d(kv, "dctK", 1.0); P.dctBeta = (float)kv_d(kv, "dctBeta", 0.5); P.dctLow = (float)kv_d(kv, "dctLow", 1); P.dctR = (float)kv_d(kv, "dctR", 0); P.dctRA = (float)kv_d(kv, "dctRA", 2); P.dctRG = (float)kv_d(kv, "dctRG", 1.2);
+  P.dctStep = (int)kv_d(kv, "dctStep", quality >= 2 ? 2 : 4); P.dctStep = P.dctStep <= 2 ? 2 : (P.dctStep >= 8 ? 8 : 4);
   P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);
-  if (quality >= 1) { P.nlm = quality >= 2 ? 5 : 3; P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일
+  if (quality >= 1) { P.nlm = (int)kv_d(kv, "nlmR", quality >= 2 ? 5 : 3); P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);
   P.sharpen = sh > 0.f ? 1 : 0; P.noOver = 1; P.shB[0] = sh; P.shB[1] = sh; P.shB[2] = sh * 0.5f; P.shC[0] = 1.f; P.shC[1] = 0.f; P.shC[2] = 0.f;
   float blend = (float)(kv_d(kv, "blend", 0) / 100.0); P.mixOn = blend > 0.f; P.mix = 1.f - blend;
