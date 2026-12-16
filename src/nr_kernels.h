@@ -605,11 +605,82 @@ NR_KERNEL(k_dctw) NR_BEGIN NR_GUARD
   }
 NR_END
 
+/* ---- noise view helpers (k_finish, I_VIEW 4..7): each YCbCr (BT.709) channel with its noise contrast-enhanced, like the
+   channel panels of a noise-profile window. Y in grey, Cr tinted red, Cb tinted blue. Values are in the working space (after the
+   linear-light variance stabilizing transform when Input Data Gamma = Linear), so noise looks about equally strong in darks and brights. */
+NR_FN float nr_nvval(GP const float* ar, int oA, int oB, int oC, int hasB, int src, float mix, int px, int c, int i) {
+  float raw = ar[oA + c * px + i];
+  if (src == 0) return raw;
+  float filt = ar[oB + c * px + i] + (hasB ? ar[oC + c * px + i] : 0.0f);
+  return raw + (filt - raw) * mix;
+}
+/* opponent (nr_rgb2ycc) -> BT.709 Y, Cr, Cb (in this order: the panel order) */
+NR_FN void nr_opp2ycrcb(float y, float c1, float c2, PV float* o) {
+  float r, g, b; nr_ycc2rgb(y, c1, c2, &r, &g, &b);
+  float Y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+  o[0] = Y; o[1] = (r - Y) * (1.0f / 1.5748f); o[2] = (b - Y) * (1.0f / 1.8556f);
+}
+/* k = 0 Y, 1 Cr, 2 Cb. v = value, m = local mean, g = gain. The local mean keeps the picture readable; the deviation (mostly noise) is amplified */
+NR_FN void nr_nvcolor(int k, float v, float m, float g, PV float* o) {
+  float t = g * (v - m); t = t / (1.0f + 2.0f * fabsf(t));   /* soft limit: noise-sized deviations stay ~linear, edges do not blow out */
+  if (k == 0) { float d = m + t; o[0] = d; o[1] = d; o[2] = d; return; }
+  float d = 0.5f + 2.0f * m + t;
+  if (k == 1) { o[0] = 1.30f * d; o[1] = 0.80f * d; o[2] = 0.88f * d; }
+  else        { o[0] = 0.92f * d; o[1] = 0.90f * d; o[2] = 1.30f * d; }
+}
+/* 5 x 7 glyphs for the panel labels: 0 'Y', 1 'C', 2 'r', 3 'b'. Row 0 = top, bit 4 = left column */
+NR_FN int nr_glyph(int g, int row) {
+  if (g == 0) return row == 0 || row == 1 ? 17 : (row == 2 ? 10 : 4);
+  if (g == 1) return row == 0 || row == 6 ? 14 : (row == 1 || row == 5 ? 17 : 16);
+  if (g == 2) return row < 2 ? 0 : (row == 2 ? 22 : (row == 3 ? 25 : 16));
+  return row < 2 ? 16 : (row == 2 ? 22 : (row == 3 ? 25 : (row == 6 ? 30 : 17)));
+}
+/* label "Y" / "Cr" / "Cb" of panel k: 1 where (px, py) (output px from the left / top of the text, font pixel s) is on a glyph */
+NR_FN int nr_nvlabel(int k, int px, int py, int s) {
+  if (px < 0 || py < 0) return 0;
+  int cx = px / s, cy = py / s, ci = cx / 6, col = cx - ci * 6, n = k == 0 ? 1 : 2;
+  if (cy > 6 || ci >= n || col > 4) return 0;
+  int g = k == 0 ? 0 : (ci == 0 ? 1 : (k == 1 ? 2 : 3));
+  return (nr_glyph(g, cy) >> (4 - col)) & 1;
+}
+
 /* ---- 8) output: raw I_A, filtered I_B (+ residual I_C when I_HASB), mask I_M. grid = core region */
 NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
   int ew = a.i[I_EW], px = ew * a.i[I_EH], i = (y + a.i[I_OY]) * ew + (x + a.i[I_OX]);
   int gx = a.i[I_GX0] + x, gy = a.i[I_GY0] + y, mode = a.i[I_MODE], view = a.i[I_VIEW];
   GP const float* sp = SRCC_PX(gx, gy);
+  if (view >= 4) {   /* channel noise view: Y / Cr / Cb, or the three side by side (each panel shows the same source strip) */
+    int eh = a.i[I_EH], ex = x + a.i[I_OX], ey = y + a.i[I_OY], src = a.i[I_NVSRC], hasB = a.i[I_HASB];
+    float v[3], m[3] = { 0.0f, 0.0f, 0.0f }, mv[3], mm[3];
+    for (int c = 0; c < 3; ++c) v[c] = nr_nvval(arena, a.i[I_A], a.i[I_B], a.i[I_C], hasB, src, a.f[F_MIX + c], px, c, i);
+    for (int dy = -NR_NVR; dy <= NR_NVR; dy += 2) for (int dx = -NR_NVR; dx <= NR_NVR; dx += 2) {
+      int q = nr_clampi(ey + dy, 0, eh - 1) * ew + nr_clampi(ex + dx, 0, ew - 1);
+      for (int c = 0; c < 3; ++c) m[c] += nr_nvval(arena, a.i[I_A], a.i[I_B], a.i[I_C], hasB, src, a.f[F_MIX + c], px, c, q);
+    }
+    for (int c = 0; c < 3; ++c) m[c] *= 1.0f / (float)((NR_NVR + 1) * (NR_NVR + 1));
+    nr_opp2ycrcb(v[0], v[1], v[2], mv); nr_opp2ycrcb(m[0], m[1], m[2], mm);
+    int pw = a.i[I_NVPW], dx1 = a.i[I_DST], dx2 = a.i[I_DST + 2], dy1 = a.i[I_DST + 1], s = a.i[I_NVLBL];
+    int np = view == 7 ? 3 : 1;
+    for (int p = 0; p < np; ++p) {
+      int k = view == 7 ? p : view - 4, lx, x0p, wp;   /* lx = column inside the panel, x0p / wp = panel left edge / width (output px) */
+      if (view == 7) { lx = gx - a.i[I_NVX0]; x0p = dx1 + p * pw; wp = p < 2 ? pw : dx2 - dx1 - 2 * pw; if (lx >= wp) continue; }
+      else { lx = gx - dx1; x0p = dx1; wp = dx2 - dx1; }
+      int ox = x0p + lx; if (ox < dx1 || ox >= dx2) continue;
+      float o[3]; nr_nvcolor(k, mv[k], mm[k], a.f[F_NVG + k], o);
+      for (int c = 0; c < 3; ++c) o[c] = nr_vi(fminf(fmaxf(o[c], 0.0f), 1.0f), mode);   /* back to the clip's encoding so the viewer shows it as computed */
+      if (view == 7 && p > 0 && lx < (s > 2 ? s / 2 : 1)) { o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; }   /* panel separator */
+      if (s > 0) {   /* label at the bottom right (OFX images are bottom-up: dy1 is the bottom row) */
+        int n = k == 0 ? 1 : 2, tw = n * 6 * s - s, bx1 = wp - 3 * s - tw - s, bx2 = wp - 2 * s, by1 = dy1 + 2 * s, by2 = by1 + 9 * s;
+        if (lx >= bx1 && lx < bx2 && gy >= by1 && gy < by2) {
+          if (nr_nvlabel(k, lx - bx1 - s, by2 - 1 - gy - s, s)) { o[0] = nr_vi(1.0f, mode); o[1] = o[0]; o[2] = o[0]; }
+          else { o[0] *= 0.3f; o[1] *= 0.3f; o[2] *= 0.3f; }
+        }
+      }
+      GP float* qp = (GP float*)(dst + (nr_i64)(gy - a.i[I_DST + 1]) * (nr_i64)a.i[I_DST + 4]) + 4 * (ox - dx1);
+      qp[0] = o[0]; qp[1] = o[1]; qp[2] = o[2]; qp[3] = sp[3];
+    }
+    return;
+  }
   float f[3];
   for (int c = 0; c < 3; ++c) {
     float raw = arena[a.i[I_A] + c * px + i];

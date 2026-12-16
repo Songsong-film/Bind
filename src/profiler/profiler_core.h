@@ -15,6 +15,9 @@ void to_display(const FrameF& f, int gamma, std::vector<uint8_t>& rgba8);
 // 노이즈 맵 -> 히트맵 RGBA8 (cw x ch). vmax 가 0 이면 99퍼센타일로 자동
 float heatmap(const std::vector<float>& sigma, int cw, int ch, float vmax, uint8_t alpha, std::vector<uint8_t>& rgba8);
 // 미리보기: 센터 크롭 + 이웃 크롭들(시간 순, centerIdx 가 센터)로 rect 영역을 디노이즈. 좌표는 크롭 좌상단 (cropX,cropY) 기준 전역 좌표.
+// 채널 노이즈 보기 (플러그인 View 의 Y / Cr / Cb Noise 와 같은 커널): src 의 rect 영역을 Y, Cr, Cb 강조 이미지(표시용 RGBA8, 글자 없음) 3장으로.
+// src 좌상단의 전역 좌표가 (srcX, srcY). gain = 대비 배율(1 = 기본). 노이즈 처리 단계는 돌리지 않는다(입력 그대로를 보여 준다).
+bool channel_views(const KV& settings, const FrameF& src, int srcX, int srcY, int rx1, int ry1, int rx2, int ry2, std::vector<uint8_t> out[3], std::string& err);
 bool render_preview(const KV& settings, const std::vector<FrameF>& crops, int centerIdx, int cropX, int cropY,
                     int rx1, int ry1, int rx2, int ry2, FrameF& out, std::string& err);
 }

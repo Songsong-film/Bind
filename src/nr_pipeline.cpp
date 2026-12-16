@@ -125,19 +125,27 @@ TilePlan plan_tiles(size_t budget, int planes, int rw, int rh, int Hh) {
 bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOfMemory) {
   if (outOfMemory) *outOfMemory = false;
   const Params& P = J.P;
+  const bool nvOnly = noise_view_only(P);                   // 입력 프레임의 채널 노이즈 보기: 불러오기 + 출력 커널만
   if (J.centerIdx < 0 || J.centerIdx >= J.nFrames) { err = "bad center frame index"; return false; }
   ImgRef fr[kMaxFrames]; int nF = 0;
   fr[nF++] = J.frames[J.centerIdx];
-  if (P.radius > 0) for (int i = 0; i < J.nFrames && nF < kMaxFrames; ++i) if (i != J.centerIdx && J.frames[i].data) fr[nF++] = J.frames[i];
+  if (P.radius > 0 && !nvOnly) for (int i = 0; i < J.nFrames && nF < kMaxFrames; ++i) if (i != J.centerIdx && J.frames[i].data) fr[nF++] = J.frames[i];
   const ImgRef cen = fr[0];
   if (!cen.data) { err = "no source frame"; return false; }
   const int nU = nF, nNb = nU - 1;
 
-  const int rw = J.rx2 - J.rx1, rh = J.ry2 - J.ry1;
+  // 계산 영역. 세 패널 보기(view 7)는 출력 폭을 셋으로 나누고, 원본의 같은 세로 띠(패널 폭, 가로 위치 nvPos)를 계산해 k_finish 가 세 패널에 채널별로 쓴다
+  int RX1 = J.rx1, RY1 = J.ry1, RX2 = J.rx2, RY2 = J.ry2, nvPW = 0, nvX0 = 0;
+  if (P.view == 7) {
+    const int Wd = J.dst.x2 - J.dst.x1, W = cen.x2 - cen.x1; nvPW = Wd / 3; const int cw = std::min(Wd - 2 * nvPW, W);
+    if (nvPW <= 0 || cw <= 0) return true;
+    nvX0 = cen.x1 + std::max(0, std::min(W - cw, (int)std::lround(P.nvPos * W - cw * 0.5))); RX1 = nvX0; RX2 = nvX0 + cw;
+  }
+  const int rw = RX2 - RX1, rh = RY2 - RY1;
   if (rw <= 0 || rh <= 0) return true;
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
-  const int planes = 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
+  const int planes = nvOnly ? 3 : 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
   const bool useME = P.motionRange > 0 && nNb > 0;
   const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
@@ -187,10 +195,27 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     be.launch(K_STATFIN, nNb, 1, a, arena, arena, arena, arena);
   }
 
-  for (int y0 = J.ry1; y0 < J.ry2; y0 += coreH) for (int x0 = J.rx1; x0 < J.rx2; x0 += coreW) {
-    const int x1 = std::min(x0 + coreW, J.rx2), y1 = std::min(y0 + coreH, J.ry2);
+  // 출력 커널 인자 (채널 노이즈 보기 포함)
+  float nvSig[3]; ycrcb_sigma(P.sig0, nvSig);
+  const int nvLbl = P.nvLabel ? std::max(2, (int)std::lround((J.dst.y2 - J.dst.y1) / 216.0)) : 0;   // 글자 한 칸 크기: 1080p 에서 5px
+  auto finishArgs = [&](KArgs& f) {
+    f.i[I_VIEW] = P.view; f.i[I_NVSRC] = P.nvSrc; f.i[I_NVPW] = nvPW; f.i[I_NVX0] = nvX0; f.i[I_NVLBL] = nvLbl;
+    for (int k = 0; k < 3; ++k) f.f[F_NVG + k] = 0.12f * P.nvGain / std::max(1e-4f, nvSig[k]);
+    for (int c = 0; c < 3; ++c) f.f[F_MIX + c] = P.mixOn ? P.mix * P.mixC[c] : 1.f;
+    setImg(f, I_SRC_C, cen); setImg(f, I_DST, J.dst);
+  };
+
+  for (int y0 = RY1; y0 < RY2; y0 += coreH) for (int x0 = RX1; x0 < RX2; x0 += coreW) {
+    const int x1 = std::min(x0 + coreW, RX2), y1 = std::min(y0 + coreH, RY2);
     auto floor32 = [](int v) { return (v >= 0 ? v / 32 : -((-v + 31) / 32)) * 32; };
     const int ex0 = floor32(x0 - Hh), ey0 = floor32(y0 - Hh), ew = (x1 + Hh) - ex0, eh = (y1 + Hh) - ey0; const int px = ew * eh;
+    if (nvOnly) {
+      KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_GX0] = ex0; a.i[I_GY0] = ey0; a.i[I_A] = 0; setImg(a, I_SRC_F, cen);
+      be.launch(K_LOAD, ew, eh, a, arena, arena, cen.data, arena);
+      KArgs f = mk(); f.i[I_EW] = ew; f.i[I_EH] = eh; f.i[I_MODE] = P.gammaMode; f.i[I_A] = 0; f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; finishArgs(f);
+      be.launch(K_FINISH, x1 - x0, y1 - y0, f, arena, cen.data, arena, J.dst.data);
+      continue;
+    }
     // arena 배치 (float 오프셋)
     const int oFr = 0, oCL = 3 * nU * px, oT = oCL + 3 * px, oG = oT + 3 * px, oM = oG + px, oN = oM + px, oD = oN + 3 * px, oO = oD + 3 * px, oS = oO + 3 * px;
     const int dsw = (ew + 3) / 4, dsh = (eh + 3) / 4, dsPx = dsw * dsh, cbw = (dsw + 7) / 8, cbh = (dsh + 7) / 8, bw = (ew + 15) / 16, bh = (eh + 15) / 16;
@@ -314,9 +339,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       }
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
-    f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; f.i[I_VIEW] = P.view;
-    for (int c = 0; c < 3; ++c) f.f[F_MIX + c] = P.mixOn ? P.mix * P.mixC[c] : 1.f;
-    setImg(f, I_SRC_C, cen); setImg(f, I_DST, J.dst);
+    f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; finishArgs(f);
     be.launch(K_FINISH, x1 - x0, y1 - y0, f, arena, cen.data, arena, J.dst.data);
   }
   bool ok = be.finish(err);

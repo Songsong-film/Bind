@@ -51,6 +51,19 @@ float heatmap(const std::vector<float>& s, int cw, int ch, float vmax, uint8_t a
   }
   return vmax;
 }
+bool channel_views(const KV& st, const FrameF& src, int srcX, int srcY, int rx1, int ry1, int rx2, int ry2, std::vector<uint8_t> out[3], std::string& err) {
+  rx1 = std::max(rx1, srcX); ry1 = std::max(ry1, srcY); rx2 = std::min(rx2, srcX + src.w); ry2 = std::min(ry2, srcY + src.h);
+  if (rx2 - rx1 < 8 || ry2 - ry1 < 8) { err = "channel view area is empty"; return false; }
+  auto be = make_cpu_backend(); FrameF o; o.w = rx2 - rx1; o.h = ry2 - ry1;
+  for (int k = 0; k < 3; ++k) {
+    KV kv = st; kv["view"] = std::to_string(4 + k); kv["nvSrc"] = "0"; kv["nvLabel"] = "0";
+    RenderJob J; params_from_settings(kv, J.P); J.nFrames = 1; J.centerIdx = 0; J.frames[0] = ImgRef{ (void*)src.rgba.data(), src.w * 16, srcX, srcY, srcX + src.w, srcY + src.h };
+    o.rgba.assign((size_t)o.w * o.h * 4, 0.f); J.dst = ImgRef{ o.rgba.data(), o.w * 16, rx1, ry1, rx2, ry2 }; J.rx1 = rx1; J.ry1 = ry1; J.rx2 = rx2; J.ry2 = ry2; J.tileBytes = (size_t)256 << 20;
+    if (!run_pipeline(*be, J, err)) return false;
+    to_display(o, J.P.gammaMode, out[k]);
+  }
+  return true;
+}
 bool render_preview(const KV& st, const std::vector<FrameF>& crops, int ci, int cropX, int cropY, int rx1, int ry1, int rx2, int ry2, FrameF& out, std::string& err) {
   if (crops.empty() || ci < 0 || ci >= (int)crops.size()) { err = "no frames"; return false; }
   RenderJob J; params_from_settings(st, J.P);

@@ -10,7 +10,8 @@ namespace nr {
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
-//          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..3)
+//          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7)
+//          (채널 노이즈 보기, view 4 Y / 5 Cr / 6 Cb / 7 세 패널) nvSrc(0 입력/1 결과) nvGain(%) nvPos(%, 세 패널의 띠 위치) nvLabel(0/1)
 //          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats)
 // 거친 대역 σ 상한(공간 추정 프로파일 전용): 질감/큰 구조(커튼 주름 등)가 평탄 영역 측정에 섞이면 거친 대역 σ가 화이트 노이즈 이론값보다
 // 수십 배 커져 신호를 노이즈로 오인해 지운다. 가는 대역(b1)에서 외삽한 이론값의 배수로 상한을 둔다. 루마는 보수적으로, 색차는 저주파 노이즈가 흔하므로 느슨하게.
@@ -71,11 +72,14 @@ inline void params_from_settings(const KV& kv, Params& P) {
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);
   P.sharpen = sh > 0.f ? 1 : 0; P.noOver = 1; P.shB[0] = sh; P.shB[1] = sh; P.shB[2] = sh * 0.5f; P.shC[0] = 1.f; P.shC[1] = 0.f; P.shC[2] = 0.f;
   float blend = (float)(kv_d(kv, "blend", 0) / 100.0); P.mixOn = blend > 0.f; P.mix = 1.f - blend;
-  P.view = (int)kv_d(kv, "view", 0);
+  P.view = std::max(0, std::min(7, (int)kv_d(kv, "view", 0)));
+  P.nvSrc = kv_d(kv, "nvSrc", 0) > 0.5 ? 1 : 0; P.nvGain = (float)std::max(0.05, kv_d(kv, "nvGain", 100) / 100.0); P.nvPos = (float)std::max(0.0, std::min(1.0, kv_d(kv, "nvPos", 50) / 100.0));
+  P.nvLabel = kv_d(kv, "nvLabel", 1) > 0.5 ? 1 : 0;
   finalize_params(P);
 }
 // 반복 프레임 허용 시 가져와야 하는 프레임 반경
 inline int effective_radius(const KV& kv) {
+  if (kv_d(kv, "view", 0) >= 4 && kv_d(kv, "nvSrc", 0) < 0.5) return 0;   // 입력 프레임의 채널 노이즈 보기: 이웃 프레임이 필요 없다
   int R = std::max(0, std::min(kMaxR, (int)kv_d(kv, "temporal", 2))); double rr = kv_d(kv, "repeat", 0) / 100.0;
   if (R > 0 && rr > 0) R = std::min(kMaxR, R + (int)std::lround(R * rr / (1.0 - rr)));
   return R;
