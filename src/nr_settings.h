@@ -9,6 +9,7 @@ namespace nr {
 // 설정 키: gamma(0/1) lumaNR chromaNR (%) temporal(0..6) detail(%) sharpen(%) blend(%) quality(0 Fast/1 Balanced/2 High)
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
+//          deblock(0/1) 압축 블록 격자 디블로킹(색차), dbKY dbKC
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
 //          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7)
 //          (채널 노이즈 보기, view 4 Y / 5 Cr / 6 Cb / 7 세 패널) nvSrc(0 입력/1 결과) nvGain(%) nvPos(%, 세 패널의 띠 위치) nvLabel(0/1)
@@ -67,6 +68,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 8x8 DCT 위너(dctw): NLM + 웨이블릿 결과를 파일럿으로 삼아, 시간 필터 결과를 겹치는 8x8 DCT 계수마다 위너 이득으로 다시 거른다(Balanced 4px, High 2px 간격).
   P.dctw = quality >= 1 ? (float)kv_d(kv, "dctw", 1) : 0.f; P.dctK = (float)kv_d(kv, "dctK", 1.0); P.dctBeta = (float)kv_d(kv, "dctBeta", 0.5); P.dctLow = (float)kv_d(kv, "dctLow", 1); P.dctR = (float)kv_d(kv, "dctR", 0); P.dctRA = (float)kv_d(kv, "dctRA", 2); P.dctRG = (float)kv_d(kv, "dctRG", 1.2);
   P.dctStep = (int)kv_d(kv, "dctStep", quality >= 2 ? 2 : 4); P.dctStep = P.dctStep <= 2 ? 2 : (P.dctStep >= 8 ? 8 : 4);
+  // 압축 블록 디블로킹(deblock): 인트라 코덱(ProRes/DNxHR 등)의 색차 8x8 DCT 블록 격자(4:2:2 면 화면 16x8)에서 프레임마다 생기는 경계 계단을 각 프레임을 불러온 직후에 지운다.
+  // 격자 주기/위상과 강도는 센터 프레임에서 자동으로 잰다(격자가 없거나 클립을 확대/축소해 주기가 8/16 이 아니면 아무것도 안 함). dbKY/dbKC: 구조로 보는 루마/색차 계단(σ 배수)
+  P.deblock = kv_d(kv, "deblock", 1) > 0.5 ? 1 : 0; P.dbKY = (float)kv_d(kv, "dbKY", 1.5); P.dbKC = (float)kv_d(kv, "dbKC", 4.0); P.dbGain = (float)kv_d(kv, "dbGain", 1.0);
   P.wien2 = (float)kv_d(kv, "wien2", 1); P.w2k = (float)kv_d(kv, "w2k", 1.5); P.w2gate = (float)kv_d(kv, "w2gate", 0);
   if (quality >= 1) { P.nlm = (int)kv_d(kv, "nlmR", quality >= 2 ? 5 : 3); P.nlmSkipBands = (int)kv_d(kv, "nlmSkip", 2); P.nlmH = 1.f / (1.f - 0.75f * detail); P.nlmGuide = (float)(kv_d(kv, "guide", 120) / 100.0) * (0.5f + detailUI); }   // NLM: 미세~중간 스케일, 웨이블릿: 거친 스케일
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);

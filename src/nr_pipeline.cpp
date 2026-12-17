@@ -154,7 +154,10 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const int W = cen.x2 - cen.x1, H = cen.y2 - cen.y1;
   const int stride = std::max(2, (int)std::sqrt((double)W * H / 200000.0));
   const int cols = (W + stride - 1) / stride, rows = (H + stride - 1) / stride;
-  const size_t statFloats = (size_t)nU * ((size_t)rows * NR_STATROW + NR_INFO_STRIDE);
+  const bool dbk = P.deblock && !nvOnly;                     // 압축 블록 디블로킹: 센터 프레임 격자 통계(띠별) + 격자 표
+  const int dbNB = std::max((H + 15) / 16, (W + 31) / 32) + 1;
+  const size_t dbFloats = dbk ? (size_t)2 * dbNB * NR_DBROW + NR_DBINFO : 0;
+  const size_t statFloats = (size_t)nU * ((size_t)rows * NR_STATROW + NR_INFO_STRIDE) + dbFloats;
 
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
   size_t budget = std::min(J.tileBytes, std::min(be.maxAllocBytes(), (size_t)6 << 30));
@@ -169,6 +172,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   }
   if (!arena) { err = "out of memory (work buffer)"; if (outOfMemory) *outOfMemory = true; return false; }
   const size_t offInfo = offStat + (size_t)nU * rows * NR_STATROW;
+  const size_t offDb = offInfo + (size_t)nU * NR_INFO_STRIDE, offDbInfo = offDb + (size_t)2 * dbNB * NR_DBROW;
   const int coreW = tp.coreW, coreH = tp.coreH; const size_t extPx = tp.extPx;
   if (J.planOut) {
     TilePlanInfo& o = *J.planOut; o = TilePlanInfo(); o.nFrames = nU; o.planes = planes; o.halo = Hh; o.coreW = coreW; o.coreH = coreH;
@@ -193,6 +197,16 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     a.i[I_REPEAT] = P.repeatRate > 0.f ? 1 : 0; a.f[F_FFLICK] = P.frameFlicker; a.f[F_TQ] = K.tQ; a.f[F_TGQ] = K.tgQ; a.f[F_SCMAX] = P.tScMax;
     for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
     be.launch(K_STATFIN, nNb, 1, a, arena, arena, arena, arena);
+  }
+
+  auto dbArgs = [&](KArgs& a) {
+    a.i[I_MODE] = P.gammaMode; for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q];
+    for (int k = 0; k < 3; ++k) a.f[F_DBSIG + k] = P.sig0[k]; a.f[F_DBKY] = P.dbKY; a.f[F_DBKC] = P.dbKC; a.f[F_DBGS] = P.dbGain; a.i[I_DBINFO] = (int)offDbInfo;
+  };
+  if (dbk) {   // 압축 블록 격자: 센터 프레임 전체에서 경계 위치(절대 좌표 mod 16)별 계단 에너지 -> 주기/위상/강도
+    KArgs a = mk(); dbArgs(a); a.i[I_DBNB] = dbNB; a.i[I_STAT] = (int)offDb; setImg(a, I_SRC_C, cen);
+    be.launch(K_DBSTAT, 2, dbNB, a, arena, cen.data, cen.data, arena);
+    be.launch(K_DBFIN, 1, 1, a, arena, arena, arena, arena);
   }
 
   // 출력 커널 인자 (채널 노이즈 보기 포함)
@@ -231,6 +245,13 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     for (int s = 0; s < nU; ++s) {
       KArgs a = base(0); a.i[I_GX0] = ex0; a.i[I_GY0] = ey0; a.i[I_A] = oFr + 3 * s * px; setImg(a, I_SRC_F, fr[s]);
       be.launch(K_LOAD, ew, eh, a, arena, arena, fr[s].data, arena);
+      if (dbk) {   // 블록 경계 계단 제거: 세로 경계(가로 계단) -> 가로 경계. 구간 계단은 아직 비어 있는 oD 에 둔다
+        KArgs d = base(0); dbArgs(d); d.i[I_GX0] = ex0; d.i[I_GY0] = ey0; d.i[I_A] = oFr + 3 * s * px; d.i[I_C] = oD;
+        d.i[I_FIRST] = 0; be.launch(K_DEBLOCK, ew / 8 + 2, eh / 8 + 3, d, arena, arena, arena, arena);
+        d.i[I_FIRST] = 1; be.launch(K_DEBLOCK, ew, eh, d, arena, arena, arena, arena);
+        d.i[I_FIRST] = 2; be.launch(K_DEBLOCK, eh / 8 + 2, ew / 8 + 3, d, arena, arena, arena, arena);
+        d.i[I_FIRST] = 3; be.launch(K_DEBLOCK, ew, eh, d, arena, arena, arena, arena);
+      }
     }
     int cenOff = oFr;                                         // 센터(또는 먼지 제거된) 평면 그룹
     if (P.dust && nNb >= 3) {

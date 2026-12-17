@@ -605,6 +605,115 @@ NR_KERNEL(k_dctw) NR_BEGIN NR_GUARD
   }
 NR_END
 
+/* ---- 7d) compression block deblocking (chroma). Intra codecs (ProRes, DNxHR, MJPEG, ...) code the chroma in 8x8 DCT blocks: at high ISO the
+   chroma noise of each block is quantized on its own, so every frame carries a fixed-grid mosaic (with 4:2:2 the block is 16 x 8 image px).
+   The temporal and spatial filters treat the block edges as structure and keep them. Each loaded frame gets the grid steps removed here:
+   the step across each block boundary is measured per boundary segment (one block long, so it averages over the block) and spread over the
+   two half blocks as a linear ramp. The grid (period 8 or 16 px per axis and phase) and the strength (share of the boundary step energy that is
+   above the off-grid level, per chroma channel and axis) are measured on the centre frame (k_dbstat / k_dbfin); no grid = no change.
+   Step of a segment: S = (R1 - L1) - ((L1 - L2) + (R2 - R1)) / 2 with L2 L1 | R1 R2 = means of pixel pairs (p-4,p-3) (p-2,p-1) | (p,p+1) (p+2,p+3):
+   zero for any linear ramp, and robust to the 2 px chroma upsampling blur at the boundary. */
+NR_FN float nr_dbstep(PV const float* w) { float L2 = 0.5f * (w[0] + w[1]), L1 = 0.5f * (w[2] + w[3]), R1 = 0.5f * (w[4] + w[5]), R2 = 0.5f * (w[6] + w[7]);
+  return (R1 - L1) - 0.5f * ((L1 - L2) + (R2 - R1)); }
+NR_FN float nr_dbgate(float s, float t) { float g = 2.0f - fabsf(s) / fmaxf(t, 1e-9f); return g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g); }
+/* grid statistics on the centre frame: thread (axis, band). Axis 0 = boundaries between columns, scanned along a band of 8 rows (every second
+   band); axis 1 = boundaries between rows, band of 16 columns. Gated step^2 summed per boundary phase (absolute coordinate mod 16) */
+NR_KERNEL(k_dbstat) NR_BEGIN NR_GUARD
+  int ax = x, b = y, mode = a.i[I_MODE], nb = a.i[I_DBNB];
+  int X1 = a.i[I_SRC_C], Y1 = a.i[I_SRC_C + 1], X2 = a.i[I_SRC_C + 2], Y2 = a.i[I_SRC_C + 3];
+  GP float* o = arena + a.i[I_STAT] + (ax * nb + b) * NR_DBROW;
+  for (int k = 0; k < NR_DBROW; ++k) o[k] = 0.0f;
+  int S = ax == 0 ? 8 : 16, c0 = (ax == 0 ? Y1 : X1) + b * 2 * S, lim = ax == 0 ? Y2 : X2, s0 = ax == 0 ? X1 : Y1, L = ax == 0 ? X2 - X1 : Y2 - Y1;
+  if (c0 + S > lim) return;
+  float w[3][8]; for (int c = 0; c < 3; ++c) for (int k = 0; k < 8; ++k) w[c][k] = 0.0f;
+  float ky = a.f[F_DBKY] * a.f[F_DBSIG], kc1 = a.f[F_DBKC] * a.f[F_DBSIG + 1], kc2 = a.f[F_DBKC] * a.f[F_DBSIG + 2];
+  for (int t = 0; t < L; ++t) {
+    float m[3] = { 0.0f, 0.0f, 0.0f };
+    for (int j = 0; j < S; ++j) {
+      GP const float* p = ax == 0 ? SRCC_PX(s0 + t, c0 + j) : SRCC_PX(c0 + j, s0 + t);
+      float v[3]; nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &v[0], &v[1], &v[2]);
+      for (int c = 0; c < 3; ++c) m[c] += v[c];
+    }
+    for (int c = 0; c < 3; ++c) { for (int k = 0; k < 7; ++k) w[c][k] = w[c][k + 1]; w[c][7] = m[c] / (float)S; }
+    if (t < 7) continue;
+    int pos = s0 + t - 3, ph = ((pos % 16) + 16) % 16;   /* boundary between pos-1 and pos */
+    float cv = NR_CURVE_AT(0.5f * (w[0][3] + w[0][4]) * 0.57735027f);
+    float sy = nr_dbstep(w[0]), s1 = nr_dbstep(w[1]), s2 = nr_dbstep(w[2]), gy = nr_dbgate(sy, ky * cv);
+    s1 *= gy * nr_dbgate(s1, kc1); s2 *= gy * nr_dbgate(s2, kc2);
+    o[ph] += s1 * s1; o[16 + ph] += s2 * s2; o[32 + ph] += 1.0f;
+  }
+NR_END
+/* grid decision (one thread): per axis the phase with the most step energy, period 16 or 8 (8 when the phase 8 apart is as strong), valid when the
+   on-grid energy is clearly above the off-grid energy of the same pixel parity (chroma upsampling makes odd/even boundaries differ).
+   Gain per chroma channel = (on - off) / on: the share of the boundary steps that the grid adds on top of what any position shows */
+NR_KERNEL(k_dbfin) NR_BEGIN NR_GUARD
+  int nb = a.i[I_DBNB]; GP float* out = arena + a.i[I_DBINFO];
+  for (int ax = 0; ax < 2; ++ax) {
+    float e[2][16], n[16]; for (int k = 0; k < 16; ++k) { e[0][k] = 0.0f; e[1][k] = 0.0f; n[k] = 0.0f; }
+    for (int b = 0; b < nb; ++b) { GP const float* r = arena + a.i[I_STAT] + (ax * nb + b) * NR_DBROW;
+      for (int k = 0; k < 16; ++k) { e[0][k] += r[k]; e[1][k] += r[16 + k]; n[k] += r[32 + k]; } }
+    float T[16]; int ph = 0;
+    for (int k = 0; k < 16; ++k) { float d = fmaxf(n[k], 1.0f); e[0][k] /= d; e[1][k] /= d; T[k] = e[0][k] + e[1][k]; if (T[k] > T[ph]) ph = k; }
+    /* off-grid level: phases +-4 and +-6 from the strongest (same pixel parity, clear of the +-2 px reach of the step measure around both candidate
+       grid lines ph and ph + 8) */
+    int h = (ph + 8) & 15; float off = 0.0f, offc[2] = { 0.0f, 0.0f };
+    for (int k = 4; k <= 12; k += 2) { if (k == 8) continue; int kk = (ph + k) & 15; off += T[kk]; offc[0] += e[0][kk]; offc[1] += e[1][kk]; }
+    off *= 0.25f; offc[0] *= 0.25f; offc[1] *= 0.25f;
+    /* valid: the strongest phase is above the off-grid level by more than 4 standard errors of a phase mean (white noise only peaks by chance) */
+    float sig = 1.0f + 4.0f * sqrtf(2.0f / fmaxf(n[ph], 1.0f));
+    int valid = n[ph] > 64.0f && T[ph] > fmaxf(1.1f, sig) * off && T[ph] > 1e-20f;
+    int P = (T[h] - off) > 0.3f * (T[ph] - off) ? 8 : 16;
+    out[ax * 5] = valid ? 1.0f : 0.0f; out[ax * 5 + 1] = (float)P; out[ax * 5 + 2] = (float)(ph % P);
+    for (int c = 0; c < 2; ++c) {
+      float on = P == 8 ? 0.5f * (e[c][ph] + e[c][h]) : e[c][ph], of = offc[c];
+      float g = on > 1e-20f ? a.f[F_DBGS] * (on - of) / on : 0.0f; out[ax * 5 + 3 + c] = valid ? (g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g)) : 0.0f;
+    }
+  }
+NR_END
+/* per tile and frame, on the loaded planes (group I_A, in place). I_FIRST: 0 / 2 = segment steps of axis 0 / 1 into I_C (thread per boundary x
+   segment), 1 / 3 = apply them (thread per pixel). Segments run along the other axis' block grid (one block long) */
+NR_FN void nr_dbgeom(GP const float* g, int ax, int ew, int eh, int ex0, int ey0, PV int* P, PV int* b0, PV int* nB, PV int* S, PV int* s0, PV int* nS) {
+  int o = 1 - ax; *P = (int)g[ax * 5 + 1]; int ph = (int)g[ax * 5 + 2];
+  *S = g[o * 5] > 0.5f ? (int)g[o * 5 + 1] : 8; int phs = g[o * 5] > 0.5f ? (int)g[o * 5 + 2] : 0;
+  int len = ax == 0 ? ew : eh, wid = ax == 0 ? eh : ew, org = ax == 0 ? ex0 : ey0, orgS = ax == 0 ? ey0 : ex0;
+  *b0 = (((ph - org) % *P) + *P) % *P; *nB = *b0 < len ? (len - 1 - *b0) / *P + 1 : 0;
+  *s0 = -((((orgS - phs) % *S) + *S) % *S); *nS = (wid - *s0 + *S - 1) / *S;
+}
+NR_KERNEL(k_deblock) NR_BEGIN
+  int ew = a.i[I_EW], eh = a.i[I_EH], px = ew * eh, stage = a.i[I_FIRST], ax = stage >> 1;
+  GP const float* g = arena + a.i[I_DBINFO];
+  if (g[ax * 5] < 0.5f) return;
+  int P, b0, nB, S, s0, nS; nr_dbgeom(g, ax, ew, eh, a.i[I_GX0], a.i[I_GY0], &P, &b0, &nB, &S, &s0, &nS);
+  GP float* A = arena + a.i[I_A]; GP float* buf = arena + a.i[I_C];
+  if ((stage & 1) == 0) {
+    if (x >= nB || y >= nS) return;
+    int bp = b0 + x * P; float w[3][8]; for (int c = 0; c < 3; ++c) for (int k = 0; k < 8; ++k) w[c][k] = 0.0f;
+    for (int j = 0; j < S; ++j) {
+      int r = s0 + y * S + j; r = nr_clampi(r, 0, (ax == 0 ? eh : ew) - 1);
+      for (int k = 0; k < 8; ++k) { int q = nr_clampi(bp - 4 + k, 0, (ax == 0 ? ew : eh) - 1); int i = ax == 0 ? r * ew + q : q * ew + r;
+        for (int c = 0; c < 3; ++c) w[c][k] += A[c * px + i]; }
+    }
+    for (int c = 0; c < 3; ++c) for (int k = 0; k < 8; ++k) w[c][k] *= 1.0f / (float)S;
+    float cv = NR_CURVE_AT(0.5f * (w[0][3] + w[0][4]) * 0.57735027f);
+    float sy = nr_dbstep(w[0]), gy = nr_dbgate(sy, a.f[F_DBKY] * a.f[F_DBSIG] * cv);
+    for (int c = 1; c < 3; ++c) { float s = nr_dbstep(w[c]); buf[(y * nB + x) * 2 + c - 1] = s * gy * nr_dbgate(s, a.f[F_DBKC] * a.f[F_DBSIG + c]) * g[ax * 5 + 2 + c]; }
+    return;
+  }
+  if (x >= ew || y >= eh) return;
+  int u = ax == 0 ? x : y, v = ax == 0 ? y : x, d = ((u - b0) % P + P) % P, iL = (u - d - b0) / P, hb = P / 2;
+  if (u - d - b0 < 0) iL = -1;
+  float t = ((float)(v - s0) - 0.5f * (float)(S - 1)) / (float)S; int j0 = (int)floor(t); float fr = t - (float)j0;
+  int ja = nr_clampi(j0, 0, nS - 1), jb = nr_clampi(j0 + 1, 0, nS - 1); if (j0 < 0) fr = 0.0f;
+  int i = y * ew + x;
+  for (int c = 0; c < 2; ++c) {
+    float corr = 0.0f;
+    if (d < hb && iL >= 0 && iL < nB) { float s = buf[(ja * nB + iL) * 2 + c] * (1.0f - fr) + buf[(jb * nB + iL) * 2 + c] * fr; corr -= 0.5f * s * (1.0f - ((float)d + 0.5f) / (float)hb); }
+    int jr = P - 1 - d, iR = iL + 1;
+    if (jr < hb && iR >= 0 && iR < nB) { float s = buf[(ja * nB + iR) * 2 + c] * (1.0f - fr) + buf[(jb * nB + iR) * 2 + c] * fr; corr += 0.5f * s * (1.0f - ((float)jr + 0.5f) / (float)hb); }
+    A[(c + 1) * px + i] += corr;
+  }
+NR_END
+
 /* ---- noise view helpers (k_finish, I_VIEW 4..7): each YCbCr (BT.709) channel with its noise contrast-enhanced, like the
    channel panels of a noise-profile window. Y in grey, Cr tinted red, Cb tinted blue. Values are in the working space (after the
    linear-light variance stabilizing transform when Input Data Gamma = Linear), so noise looks about equally strong in darks and brights. */

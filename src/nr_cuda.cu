@@ -85,6 +85,9 @@ public:
       case K_WIEN2:    k_wien2<<<g, b, 0, st>>>(ar, c, f, d, a); break;
       case K_MVPRED:   k_mvpred<<<g, b, 0, st>>>(ar, c, f, d, a); break;
       case K_DCTW:     k_dctw<<<g, b, 0, st>>>(ar, c, f, d, a); break;
+      case K_DBSTAT:   k_dbstat<<<g, b, 0, st>>>(ar, c, f, d, a); break;
+      case K_DBFIN:    k_dbfin<<<g, b, 0, st>>>(ar, c, f, d, a); break;
+      case K_DEBLOCK:  k_deblock<<<g, b, 0, st>>>(ar, c, f, d, a); break;
     }
     // 실행 설정 오류(리소스 부족 등)는 즉시 보고된다. 첫 오류를 기억해 finish 에서 돌려준다.
     cudaError_t e = cudaGetLastError(); if (e != cudaSuccess && firstErr == cudaSuccess) firstErr = e;
