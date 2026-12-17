@@ -115,8 +115,17 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_NVLBL I_RAD     /* label pixel size (0 = no label) */
 #define F_NVG F_INV       /* display gain per channel (Y, Cr, Cb): contrast / noise sigma of that channel (3) */
 #define NR_NVR 8          /* local mean window: 9 x 9 samples, 2 px apart (+-8 px) */
+/* compression block deblocking (k_dbstat / k_dbfin / k_deblock): slots the other stages use for other things */
+#define I_DBINFO I_INFO   /* grid table (NR_DBINFO floats): per axis (x then y) valid, period, phase, gain c1, gain c2 */
+#define I_DBNB I_ROWS     /* k_dbstat / k_dbfin: number of bands per axis */
+#define F_DBSIG F_T0      /* noise std of Y, c1, c2 (working space, profile totals) (3) */
+#define F_DBKY F_LF       /* luma gate: a segment luma step above this x sigma_Y is real structure */
+#define F_DBKC F_AMOUNT   /* chroma gate: a segment chroma step above this x sigma_C is a real colour edge */
+#define F_DBGS F_PEN      /* scale of the measured grid gain */
+#define NR_DBROW 48       /* k_dbstat output per band: sum of gated step^2 of c1 (16 phases), c2 (16), count (16) */
+#define NR_DBINFO 10
 #define NR_DCT_TRI(u, v) ((u) <= (v) ? (u) * 8 - ((u) * ((u) - 1)) / 2 + (v) - (u) : (v) * 8 - ((v) * ((v) - 1)) / 2 + (u) - (v))
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_COUNT };
 #endif

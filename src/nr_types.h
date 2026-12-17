@@ -46,6 +46,7 @@ struct Params {
   float fbTol; int fbRad, fbMin, fbMfr;  // 순/역 모션 일관성(기본 벡터 전파): 허용 오차(px, 0 = 끔), 기본 벡터를 모으는 블록 반경, 최소 일치 블록 수, 역방향 정밀 탐색 반경
   float meBias, meZeroC, meZeroF;   // 모션 추정: 벡터 크기당 비용(sig0 배수), 0 이 아닌 벡터의 추가 비용(sig0 배수; 거친/정밀 단계). 노이즈가 정지 영역에 가짜 모션을 만들지 못하게 한다
   float dctw, dctK, dctBeta, dctLow, dctR, dctRA, dctRG; int dctStep;   // 8x8 DCT 위너(공간 2단계, 방향 구분): 사용(>0), 노이즈 배수, 부분 노이즈 복원 beta, 파일럿에서 가져오는 저주파 계수(u+v < dctLow), 블록 간격(px, 2 또는 4)
+  int deblock; float dbKY, dbKC, dbGain;  // 압축 블록(8x8 DCT 격자) 디블로킹: 사용, 루마 게이트(σY 배수), 색차 게이트(σC 배수), 측정 강도 배율. 격자는 센터 프레임에서 자동 감지, 없으면 아무것도 안 함
   float tgW, tgOfs, tgBias, tgSkip, tgNW;   // 가이드 거리 폭(sd 배수), 허용 오프셋(sd 배수), 탐색 오프셋이 이겨야 하는 여유(sd 배수), 탐색 시작 문턱(sd 배수), 노이즈 패치 거리 폭 배율
 };
 // 노이즈 스펙트럼(프로파일의 대역별 sigma)에 맞춘 패치 거리 분포. 흰 노이즈 가정 대신 이 값으로 가중치를 정한다.
@@ -107,6 +108,7 @@ inline int halo_for(const Params& P) {
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)
   if (P.spatial && P.dctw > 0.f) h += 8;                             // DCT 위너: 8x8 블록이 한 화소를 덮는 범위
+  if (P.deblock && !noise_view_only(P)) h += 24;                      // 블록 디블로킹: 경계 계단(+-4px)과 반 블록 램프(8px), 구간 보간(블록 하나)
   return h < 2 ? 2 : h;
 }
 }  // namespace nr

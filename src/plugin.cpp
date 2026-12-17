@@ -153,6 +153,7 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
   dD(ps, "flicker", "Flicker Compensation (%)", 0, 0, 100, "adv");
   dD(ps, "repeat", "Repeated Frames (%)", 0, 0, 80, "adv");
   dB(ps, "dust", "Dust and Scratches", 0, "adv");
+  dB(ps, "deblock", "Compression Block Reduction", 1, "adv");   // 인트라 코덱(ProRes/DNxHR 등) 색차 블록 격자 경계 제거. 격자가 없으면 자동으로 아무것도 안 함
   dI(ps, "tileMB", "GPU/CPU Tile Memory (MB)", 1536, 128, 32768, "adv");
   // --- 저장되는 프로파일 (숨김)
   dB(ps, "hasProfile", "hasProfile", 0, nullptr, true);
@@ -169,7 +170,7 @@ static OfxStatus createInstance(OfxImageEffectHandle eff) {
   gEff->clipGetHandle(eff, kOfxImageEffectSimpleSourceClipName, &i->src, nullptr);
   gEff->clipGetHandle(eff, kOfxImageEffectOutputClipName, &i->dst, nullptr);
   auto add = [&](const std::string& n) { OfxParamHandle h = nullptr; gParam->paramGetHandle(i->ps, n.c_str(), &h, nullptr); i->p[n] = h; };
-  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "tileMB", "hasProfile", "profTemporal" }) add(n);
+  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "deblock", "tileMB", "hasProfile", "profTemporal" }) add(n);
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) add("prof_" + std::to_string(c) + "_" + std::to_string(b));
   for (int k = 0; k < 8; ++k) add("curve_" + std::to_string(k));
   OfxPropertySetHandle p; gEff->getPropertySet(eff, &p); gProp->propSetPointer(p, kOfxPropInstanceData, 0, i);
@@ -189,7 +190,7 @@ static nr::KV current_settings(Inst* i, double t) {
   num("detail", gD(i, "detail", t)); num("sharpen", gD(i, "sharpen", t)); num("blend", gD(i, "blend", t)); num("view", gI(i, "view", t));
   num("nvSrc", gI(i, "nvSrc", t)); num("nvGain", gD(i, "nvGain", t)); num("nvPos", gD(i, "nvPos", t));
   num("quality", gI(i, "quality", t)); num("motion", gI(i, "motion", t)); num("coarse", gD(i, "coarse", t)); num("flicker", gD(i, "flicker", t));
-  num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("genericNoise", gD(i, "genericNoise", t));
+  num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("deblock", gI(i, "deblock", t)); num("genericNoise", gD(i, "genericNoise", t));
   bool has = gI(i, "hasProfile", t) != 0 && gD(i, "prof_0_0", t) > 0.0; kv["hasProfile"] = has ? "1" : "0"; kv["profTemporal"] = (has && gI(i, "profTemporal", t)) ? "1" : "0";
   if (has) { float s[15], c[8]; for (int q = 0; q < 15; ++q) s[q] = (float)gD(i, "prof_" + std::to_string(q / nr::kBands) + "_" + std::to_string(q % nr::kBands), t); for (int q = 0; q < 8; ++q) c[q] = (float)gD(i, "curve_" + std::to_string(q), t);
     kv["sigma"] = nr::floats_to_str(s, 15); kv["curve"] = nr::floats_to_str(c, 8); }

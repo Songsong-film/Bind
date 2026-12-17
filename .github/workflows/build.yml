@@ -58,6 +58,8 @@ jobs:
           NR_TEX_CHECK=1 ./nr_texture_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_noiseview_test tests/nr_noiseview_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           ./nr_noiseview_test
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_deblock_test tests/nr_deblock_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_deblock_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_cpu.cpp src/nr_pipeline.cpp   # 실촬영 평가 도구: 컴파일만 확인 (데이터는 tools/fetch_real_noise.py 로 받아 수동 실행)
 
   # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)
@@ -78,6 +80,7 @@ jobs:
         run: |
           python3 -m pip install numpy
           python3 tools/make_parity_frames.py frames
+          python3 tools/make_parity_frames.py frames_blk --blocks
       - name: Compare OpenCL (pocl) vs CPU
         env:
           BIND_CL_TYPE: cpu
@@ -89,7 +92,9 @@ jobs:
           # 채널 노이즈 보기(View 7 = Y | Cr | Cb 세 패널, 입력 기준 / 결과 기준)도 같은 커널이어야 한다
           ./bind_cli --frames $F --center-index 2 --out out_nv.rimg --backend opencl --compare cpu --profile auto quality=1 view=7 | tee -a parity.log
           ./bind_cli --frames $F --center-index 2 --out out_nv2.rimg --backend opencl --compare cpu --profile auto quality=1 view=5 nvSrc=1 | tee -a parity.log
-          test "$(grep -c 'COMPARE opencl vs cpu.* OK' parity.log)" = 4
+          # 압축 블록 디블로킹(격자 감지 + 경계 계단 제거): 16x8 색차 블록 격자가 있는 프레임
+          ./bind_cli --frames frames_blk/f0.rimg,frames_blk/f1.rimg,frames_blk/f2.rimg,frames_blk/f3.rimg,frames_blk/f4.rimg --center-index 2 --out out_blk.rimg --backend opencl --compare cpu --profile auto quality=1 | tee -a parity.log
+          test "$(grep -c 'COMPARE opencl vs cpu.* OK' parity.log)" = 5
 
   # ------------------------------------------------------------------ Windows: CUDA + OpenCL, Inno Setup 설치 프로그램
   windows:
