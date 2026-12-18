@@ -52,7 +52,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;
   float luma = (float)(kv_d(kv, "lumaNR", 0) / 100.0), chroma = (float)(kv_d(kv, "chromaNR", 0) / 100.0);
-  P.sAmtC[0] = luma; P.sAmtC[1] = P.sAmtC[2] = chroma;
+  // Preserve Detail 이 50 을 넘으면 루마 공간 제거량을 직접 줄인다(50 -> 100 이면 x1.0 -> x0.6). 질감이 노이즈보다 약한 평탄부에서는 구조 게이트가 못 막아 슬라이더만으로는 효과가 거의 없었다.
+  const float lumaKeep = 1.f - 0.8f * std::max(0.f, detailUI - 0.5f);
+  P.sAmtC[0] = luma * lumaKeep; P.sAmtC[1] = P.sAmtC[2] = chroma;
   { float sl = (float)(kv_d(kv, "sLevel", 100) / 100.0); for (int c = 0; c < 3; ++c) { P.sLevelC[c] = sl; P.mixC[c] = 1.f; } }   // sLevel: 공간 필터 임계값 배율(%)
   const float coarseC = (float)(kv_d(kv, "coarseC", 100) / 100.0);
   for (int b = 0; b < kBands; ++b) { P.sLevelB[b] = 1.f; P.sAmtB[b] = b < 3 ? 1.f : (b == 3 ? coarse : coarse * 0.3f); P.sAmtBC[b] = b < 3 ? 1.f : coarseC; }
@@ -105,7 +107,7 @@ struct AutoTuneMode {
 struct AutoTuneCoef {
   bool capSigma = true;        // 단일 프레임: 렌더와 같은 거친 대역 상한을 적용한 σ 로 t 를 계산 (질감이 섞인 거친 대역이 노이즈 정도를 부풀리지 않도록)
   AutoTuneMode still = { 0.003, 5.0, -0.4, { 45.0, 40.0, 40.0, 85.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 70.0, -10.0 }, { 0.0, 0.0 } };
-  AutoTuneMode video = { 0.003, 3.0, -0.4, { 40.0, 35.0, 30.0, 75.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 55.0, -15.0 }, { 1.0, 5.0 } };
+  AutoTuneMode video = { 0.003, 3.0, -0.4, { 36.0, 30.0, 28.0, 62.0 }, { 70.0, 30.0, 60.0, 100.0 }, { 55.0, -15.0 }, { 1.0, 5.0 } };
 };
 // "이름=값" 으로 계수 하나를 바꾼다(평가 도구용). 이름: capSigma, {still|video}.{sRef|tDiv|tMin|luma0..3|chroma0..3|detail0..1|temporal0..1}. 알 수 없는 이름이면 false.
 inline bool set_auto_tune_coef(AutoTuneCoef& k, const std::string& name, double v) {
