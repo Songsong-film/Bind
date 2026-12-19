@@ -62,10 +62,10 @@ int main(int argc, char** argv) {
   std::printf("MEAN keep %.3f | worst min %.3f | worst spread %.3f\n", sumKeep / nK, worstMin, worstSpread);
   if (std::getenv("NR_TEX_CHECK")) {   // CI 회귀 기준 (기본 파라미터)
     int f = 0;
-    // 기준: DCT 위너 도입 전(dctw=0) mean 0.887 / min 0.462 / spread 0.103, 도입 후 0.892 / 0.530 / 0.081. 도입 전 수준으로 돌아가면 실패한다.
-    if (sumKeep / nK < 0.88) { std::printf("FAIL: mean keep %.3f < 0.88\n", sumKeep / nK); ++f; }
-    if (worstMin < 0.50) { std::printf("FAIL: worst direction keep %.3f < 0.50\n", worstMin); ++f; }
-    if (worstSpread > 0.09) { std::printf("FAIL: direction spread %.3f > 0.09\n", worstSpread); ++f; }
+    // 기준: DCT 위너 도입 전 0.887 / 0.462 / 0.103, 도입 후 0.892 / 0.530 / 0.081, 방향성 구조 텐서 게이트 후 0.907 / 0.602 / 0.074. 여유를 두고 그 아래로 돌아가면 실패한다.
+    if (sumKeep / nK < 0.90) { std::printf("FAIL: mean keep %.3f < 0.90\n", sumKeep / nK); ++f; }
+    if (worstMin < 0.59) { std::printf("FAIL: worst direction keep %.3f < 0.59\n", worstMin); ++f; }
+    if (worstSpread > 0.08) { std::printf("FAIL: direction spread %.3f > 0.08\n", worstSpread); ++f; }
     std::printf(f ? "TEXTURE FAILED\n" : "TEXTURE OK\n"); return f ? 1 : 0;
   }
   return 0;

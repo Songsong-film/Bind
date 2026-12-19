@@ -414,7 +414,8 @@ NR_KERNEL(k_sub) NR_BEGIN NR_GUARD
 NR_END
 
 /* ---- 6b) local SNR detail gate (0..1): 7x7 variance of the temporally filtered luma (A) against the expected noise variance.
-        ~0 in noise-only areas, ~1 where real texture/edges clearly exceed the noise. Output: plane I_S */
+        ~0 in noise-only areas, ~1 where real texture/edges clearly exceed the noise. A 3x3 structure-tensor term
+        (max with the variance gate) adds weak protection to oriented low-contrast texture. Output: plane I_S */
 NR_KERNEL(k_struct) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], i = y * w + x;
   GP const float* L = arena + a.i[I_A];
@@ -425,7 +426,31 @@ NR_KERNEL(k_struct) NR_BEGIN NR_GUARD
   float nv = sg * sg * (48.0f / 49.0f);
   float snr2 = nv > 1e-14f ? var / nv - 1.0f : 0.0f;
   float r = (snr2 - 1.0f) * (1.0f / 3.0f);
-  arena[a.i[I_S] + i] = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+  float baseGate = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
+
+  /* Directional weak-texture protection. A local variance gate cannot distinguish
+     low-contrast folds/strands from noise when their energy is below the scalar
+     variance threshold. The structure tensor pools gradients over 3x3 samples:
+     coherent oriented energy is more likely to be real texture than isotropic noise.
+     For central differences, white-noise E[gx^2 + gy^2] ~= sigma^2. */
+  float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
+  for (int yy = -1; yy <= 1; ++yy) for (int xx = -1; xx <= 1; ++xx) {
+    float gx = 0.5f * (nr_at(L, w, h, x + xx + 1, y + yy) - nr_at(L, w, h, x + xx - 1, y + yy));
+    float gy = 0.5f * (nr_at(L, w, h, x + xx, y + yy + 1) - nr_at(L, w, h, x + xx, y + yy - 1));
+    jxx += gx * gx; jyy += gy * gy; jxy += gx * gy;
+  }
+  jxx *= (1.0f / 9.0f); jyy *= (1.0f / 9.0f); jxy *= (1.0f / 9.0f);
+  float trace = jxx + jyy;
+  float anis = sqrtf((jxx - jyy) * (jxx - jyy) + 4.0f * jxy * jxy) / (trace + 1e-12f);
+  /* A conservative noise-floor subtraction prevents random gradient anisotropy
+     from protecting noise. Smooth ramp starts just above the expected noise energy. */
+  float dirSnr = nv > 1e-14f ? trace / nv - 1.0f : 0.0f;
+  float dirConf = dirSnr > 0.0f ? dirSnr / (dirSnr + 1.25f) : 0.0f;
+  /* Fixed gain (= Preserve Detail at its default 50%, times 0.6): the consumers of I_S already scale the gate
+     by F_DETAIL, so multiplying by it here too would make the slider act quadratically on this term. */
+  float dirGate = 0.30f * anis * dirConf;
+  float gate = baseGate > dirGate ? baseGate : dirGate;
+  arena[a.i[I_S] + i] = gate < 0.0f ? 0.0f : (gate > 1.0f ? 1.0f : gate);
 NR_END
 
 /* ---- 7) local-variance Wiener shrink + noise-aware sharpening. detail: I_A, accumulate into I_B, temporal gain: I_G,
