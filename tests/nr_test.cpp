@@ -81,6 +81,20 @@ int main(int argc, char** argv) {
     J.tileBytes = (size_t)10 << 20; J.dst = ImgRef{ b.data(), W0*16, 0,0,W0,H0 }; render_cpu(J, e);
     double md = 0; for (size_t i = 0; i < a.size(); ++i) md = std::max(md, (double)std::fabs(a[i]-b[i]));
     printf("tile-seam with motion+NLM (10MB tiles vs 1 tile): %.3g\n", md); if (md > 1e-5) { printf("FAIL: tile seam (ME/NLM)\n"); ++fails; } }
+  // 빠른 패닝: 프레임당 10px 이동하는 장면에서 센터와 4프레임 떨어진 이웃은 40px 이동한다. 거친 탐색을 프레임당 속도로 쓰면(mvDt) 이전보다 좋아야 하고, 타일 분할과도 무관해야 한다
+  { const int NF = 9, CI = 4, SP = 10; std::vector<std::vector<float>> fp(NF); std::vector<float> refp;
+    auto mk = [&](std::vector<float>& f, int t, bool noisy) { f.resize((size_t)W0 * H0 * 4); std::mt19937 g(5 + t * 7919); std::normal_distribution<float> n(0.f, sg);
+      for (int y = 0; y < H0; ++y) for (int x = 0; x < W0; ++x) for (int c = 0; c < 4; ++c) f[((size_t)y * W0 + x) * 4 + c] = c == 3 ? 1.f : clean(x - SP * (t - CI), y, 0, W0, H0, c) + (noisy ? n(g) : 0.f); };
+    for (int t = 0; t < NF; ++t) mk(fp[t], t, true); mk(refp, CI, false);
+    Params P = defaults(sg); P.radius = 4; P.motionRange = 16; P.spatial = 0; P.mvDt = 0; finalize_params(P);
+    double a0 = psnr(run(fp, CI, P, W0, H0), refp, W0, H0); P.mvDt = 3; double a1 = psnr(run(fp, CI, P, W0, H0), refp, W0, H0);
+    printf("fast pan %d px/frame, R=4 temporal only: mvDt off %.2f dB, mvDt=3 %.2f dB\n", SP, a0, a1); if (a1 < a0 + 0.3) { printf("FAIL: fast pan must gain with mvDt\n"); ++fails; }
+    RenderJob J; J.nFrames = NF; J.centerIdx = CI; for (int i = 0; i < NF; ++i) J.frames[i] = ImgRef{ (void*)fp[i].data(), W0 * 16, 0, 0, W0, H0 };
+    std::vector<float> a((size_t)W0*H0*4), b((size_t)W0*H0*4); P.spatial = 1; P.nlm = 2; P.nlmH = 1.4f; P.nlmSkipBands = 2; finalize_params(P); J.P = P; J.rx2 = W0; J.ry2 = H0; std::string e;
+    J.dst = ImgRef{ a.data(), W0*16, 0,0,W0,H0 }; render_cpu(J, e);
+    TilePlanInfo plan; J.planOut = &plan; J.tileBytes = (size_t)9 << 20; J.dst = ImgRef{ b.data(), W0*16, 0,0,W0,H0 }; render_cpu(J, e);
+    double md = 0; for (size_t i = 0; i < a.size(); ++i) md = std::max(md, (double)std::fabs(a[i]-b[i]));
+    printf("tile-seam fast pan (9MB tiles vs 1 tile, %dx%d tiles, halo %d): %.3g\n", plan.tilesX, plan.tilesY, plan.halo, md); if (plan.tilesX * plan.tilesY < 2) { printf("FAIL: fast pan seam test did not tile\n"); ++fails; } if (md > 1e-5) { printf("FAIL: tile seam (fast pan)\n"); ++fails; } }
   // 정지 장면에서 모션 탐색이 시간 필터 이득을 깎으면 안 된다 (노이즈가 0 이 아닌 가짜 벡터를 만들어 평균이 덜 되는 문제: 영벡터 우선 비용 meZC/meZF 로 막는다)
   { std::vector<std::vector<float>> st(9); for (int t = 0; t < 9; ++t) makeFrame(st[t], W0, H0, 0, sg, 11 + 100 * t, true);   // 장면은 같고 노이즈만 프레임마다 다름
     std::vector<float> clr; makeFrame(clr, W0, H0, 0, 0, 0, false);
