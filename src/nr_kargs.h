@@ -109,6 +109,9 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
 #define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
+#define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */
+#define I_MCAP I_STEP     /* k_mec: largest total coarse vector (1/4-res px) when a prediction is used */
+#define F_MPS F_AMOUNT    /* k_mec: factor applied to the predicted vectors */
 #define I_NVSRC I_FIRST   /* 0 = input frame, 1 = result after NR */
 #define I_NVPW I_STEP     /* panels: width of the first two panels (output px). The third takes the rest */
 #define I_NVX0 I_SEARCH   /* panels: left edge of the source strip (image coords) */

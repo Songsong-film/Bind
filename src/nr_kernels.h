@@ -214,12 +214,32 @@ NR_KERNEL(k_mec) NR_BEGIN NR_GUARD
   int dw = a.i[I_DSW], dh = a.i[I_DSH], R = a.i[I_MRC];
   GP const float* cp = arena + a.i[I_A]; GP const float* np = arena + a.i[I_B];
   int x0 = x * 8, y0 = y * 8; float best = 1e30f; int bx = 0, by = 0;
-  for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
-    float sad = 0.0f;
-    for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i)
-      sad += fabsf(nr_at(cp, dw, dh, x0 + i, y0 + j) - nr_at(np, dw, dh, x0 + i + dx, y0 + j + dy));
-    sad = sad * (1.0f / 64.0f) + a.f[F_MEBIAS] * (float)(NR_IABS(dx) + NR_IABS(dy)) + ((dx | dy) != 0 ? a.f[F_MEZERO] : 0.0f);
-    if (sad < best) { best = sad; bx = dx; by = dy; }
+  /* a prediction (consistent motion of a nearer frame on the same side, scaled by the frame distance ratio) moves the +-R window, so R is a per-frame
+     speed and far frames of a fast pan are still found. The total vector stays within I_MCAP (the tile halo is sized for it). The old zero-centred window always competes. */
+  int px0 = 0, py0 = 0, cap = a.i[I_MCAP];
+  if (a.i[I_MPRED] > 0) {
+    float qx = 0.0f, qy = 0.0f; GP const float* pp = arena + a.i[I_MPRED];
+    if (a.i[I_FIRST]) {                              /* fine vectors of a nearer frame (full-res px, 0 = no consistent motion): first moving one of the 2x2 blocks this block covers */
+      int bw = a.i[I_BW], bh = a.i[I_BH];
+      for (int q = 0; q < 4; ++q) {
+        int bxq = nr_clampi(2 * x + (q & 1), 0, bw - 1), byq = nr_clampi(2 * y + (q >> 1), 0, bh - 1);
+        float ux = pp[(byq * bw + bxq) * 2], uy = pp[(byq * bw + bxq) * 2 + 1];
+        if (ux != 0.0f || uy != 0.0f) { qx = 0.25f * ux; qy = 0.25f * uy; break; }
+      }
+    } else { qx = pp[(y * a.i[I_CBW] + x) * 2]; qy = pp[(y * a.i[I_CBW] + x) * 2 + 1]; }
+    int lim = cap > R ? cap - R : 0;
+    float sx = qx * a.f[F_MPS], sy = qy * a.f[F_MPS];   /* round half away from zero (plain casts only: the same code runs on every GPU backend) */
+    px0 = nr_clampi((int)(sx + (sx >= 0.0f ? 0.5f : -0.5f)), -lim, lim); py0 = nr_clampi((int)(sy + (sy >= 0.0f ? 0.5f : -0.5f)), -lim, lim);
+  }
+  for (int c = 0; c < ((px0 | py0) != 0 ? 2 : 1); ++c) {   /* c == 1: the old window around zero, only when the prediction moves */
+    int cx0 = c == 0 ? px0 : 0, cy0 = c == 0 ? py0 : 0;
+    for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
+      int vx = cx0 + dx, vy = cy0 + dy; float sad = 0.0f;
+      for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i)
+        sad += fabsf(nr_at(cp, dw, dh, x0 + i, y0 + j) - nr_at(np, dw, dh, x0 + i + vx, y0 + j + vy));
+      sad = sad * (1.0f / 64.0f) + a.f[F_MEBIAS] * (float)(NR_IABS(vx) + NR_IABS(vy)) + ((vx | vy) != 0 ? a.f[F_MEZERO] : 0.0f);
+      if (sad < best) { best = sad; bx = vx; by = vy; }
+    }
   }
   GP float* o = arena + a.i[I_C] + (y * a.i[I_CBW] + x) * 2; o[0] = (float)bx; o[1] = (float)by;
 NR_END

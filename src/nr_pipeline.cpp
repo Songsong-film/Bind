@@ -1,6 +1,7 @@
 // nr_pipeline.cpp - 백엔드에 독립적인 타일 파이프라인 (호스트 로직)
 #include "nr_api.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -127,9 +128,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const Params& P = J.P;
   const bool nvOnly = noise_view_only(P);                   // 입력 프레임의 채널 노이즈 보기: 불러오기 + 출력 커널만
   if (J.centerIdx < 0 || J.centerIdx >= J.nFrames) { err = "bad center frame index"; return false; }
-  ImgRef fr[kMaxFrames]; int nF = 0;
-  fr[nF++] = J.frames[J.centerIdx];
-  if (P.radius > 0 && !nvOnly) for (int i = 0; i < J.nFrames && nF < kMaxFrames; ++i) if (i != J.centerIdx && J.frames[i].data) fr[nF++] = J.frames[i];
+  ImgRef fr[kMaxFrames]; int frIdx[kMaxFrames]; int nF = 0;   // frIdx: 프레임의 시간축 위치 (센터 = centerIdx)
+  frIdx[nF] = J.centerIdx; fr[nF++] = J.frames[J.centerIdx];
+  if (P.radius > 0 && !nvOnly) for (int i = 0; i < J.nFrames && nF < kMaxFrames; ++i) if (i != J.centerIdx && J.frames[i].data) { frIdx[nF] = i; fr[nF++] = J.frames[i]; }
   const ImgRef cen = fr[0];
   if (!cen.data) { err = "no source frame"; return false; }
   const int nU = nF, nNb = nU - 1;
@@ -272,15 +273,31 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         KArgs a = base(0); a.i[I_A] = oFr + 3 * s2 * px; a.i[I_B] = oDS + s2 * dsPx; a.i[I_DSW] = dsw; a.i[I_DSH] = dsh;
         be.launch(K_DS, dsw, dsh, a, arena, arena, arena, arena);
       }
+      // 이웃 프레임 간격 dt = |위치 - 센터|. 빠른 패닝: 간격이 큰 프레임의 거친 탐색은 같은 쪽 가까운 프레임(dt' < dt)의 거친 벡터 x dt/dt' 를 중심으로 +-mrc 를 찾는다
+      // (가까운 프레임부터 처리). 전체 벡터는 mrc * min(dt, mvDt) 이내 (타일 여유가 이에 맞춰져 있다). mvDt <= 1 이면 이전 동작(항상 0 중심 +-mrc).
+      const int dtCap = mv_dt_cap(P);
+      int order[kMaxFrames], dtOf[kMaxFrames], predN[kMaxFrames]; float predS[kMaxFrames];
+      for (int n = 1; n < nU; ++n) { order[n - 1] = n; dtOf[n] = std::abs(frIdx[n] - J.centerIdx); }
+      std::sort(order, order + nNb, [&](int p, int q) { return dtOf[p] != dtOf[q] ? dtOf[p] < dtOf[q] : p < q; });
       for (int n = 1; n < nU; ++n) {
+        predN[n] = 0; predS[n] = 0.f; int bestDt = 0;
+        if (dtCap > 1) for (int m = 1; m < nU; ++m)
+          if (m != n && (frIdx[m] > J.centerIdx) == (frIdx[n] > J.centerIdx) && dtOf[m] < dtOf[n] && dtOf[m] > bestDt) { bestDt = dtOf[m]; predN[n] = m; predS[n] = (float)dtOf[n] / (float)dtOf[m]; }
+      }
+      for (int oi = 0; oi < nNb; ++oi) {
+        const int n = order[oi];
         KArgs a = base(0); a.i[I_A] = oDS; a.i[I_B] = oDS + n * dsPx; a.i[I_C] = oMVC + (n - 1) * cbw * cbh * 2;
         a.i[I_DSW] = dsw; a.i[I_DSH] = dsh; a.i[I_MRC] = mrc; a.i[I_CBW] = cbw; a.f[F_MEBIAS] = P.meBias * P.sig0[0]; a.f[F_MEZERO] = P.meZeroC * P.sig0[0];
+        a.i[I_MCAP] = mrc * std::max(1, std::min(dtOf[n], dtCap));
+        if (predN[n] > 0) {   // 예측: 가까운 프레임의 순/역 일치 벡터(진짜 움직임만, 풀해상도 px). fb 가 꺼져 있으면 그 프레임의 거친 벡터
+          a.i[I_MPRED] = fb ? oMVP + (predN[n] - 1) * bw * bh * 2 : oMVC + (predN[n] - 1) * cbw * cbh * 2; a.i[I_FIRST] = fb ? 1 : 0; a.i[I_BW] = bw; a.i[I_BH] = bh; a.f[F_MPS] = predS[n]; }
         be.launch(K_MEC, cbw, cbh, a, arena, arena, arena, arena);
         KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = oFr + 3 * n * px; f.i[I_C] = oMVC + (n - 1) * cbw * cbh * 2; f.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2;
         f.i[I_CBW] = cbw; f.i[I_CBH] = cbh; f.i[I_BW] = bw; f.i[I_MFR] = 3; f.f[F_MEBIAS] = P.meBias * P.sig0[0]; f.f[F_MEZERO] = P.meZeroF * P.sig0[0];
         be.launch(K_MEF, bw, bh, f, arena, arena, arena, arena);
         if (fb) {   // 역방향: 이웃 -> 센터. 시간 필터가 끝날 때까지 oD(작업 평면)는 비어 있으므로 거기에 둔다
           KArgs c = a; c.i[I_A] = oDS + n * dsPx; c.i[I_B] = oDS; c.i[I_C] = oMVBC;
+          c.i[I_MPRED] = 0; c.i[I_FIRST] = 0; if (predN[n] > 0) { c.i[I_MPRED] = oMVC + (n - 1) * cbw * cbh * 2; c.f[F_MPS] = -1.f; }   // 역방향: 방금 구한 순방향 거친 벡터의 반대를 중심으로
           be.launch(K_MEC, cbw, cbh, c, arena, arena, arena, arena);
           KArgs g = f; g.i[I_A] = oFr + 3 * n * px; g.i[I_B] = oFr; g.i[I_C] = oMVBC; g.i[I_MFR] = std::max(0, P.fbMfr); g.i[I_MVF] = oMVB + (n - 1) * bw * bh * 2;
           be.launch(K_MEF, bw, bh, g, arena, arena, arena, arena);

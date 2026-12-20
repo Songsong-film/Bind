@@ -43,6 +43,7 @@ struct Params {
   int   tGuide;                  // 시간 필터 가이드 매칭: 1 = 각 프레임을 가볍게 흐린 루마(가이드)로 모션 후보/오프셋을 고르고 거리 가중치를 더한다 (선택 편향 감소). 0 = 이전 방식
   float tScMax;                  // 프레임 쌍별로 잰 패치 거리 배율(실제/모델)의 상한. 0 = 재지 않음
   float mvSkip;                  // > 0: 블록 모션 벡터가 0 이 아닌 곳은 원본 패치 거리가 노이즈 수준이어도 오프셋 탐색을 한다 (완만한 그라디언트가 움직인 경우)
+  int mvDt;                      // 빠른 패닝: 이웃 프레임 간격 dt 의 거친 탐색을 같은 쪽 가까운 프레임 벡터(x dt/dt')로 예측해 +-motion 범위를 프레임당 속도로 쓴다. 값 = 범위를 키우는 최대 간격 배수 (0/1 = 끔, 이전 동작)
   float fbTol; int fbRad, fbMin, fbMfr;  // 순/역 모션 일관성(기본 벡터 전파): 허용 오차(px, 0 = 끔), 기본 벡터를 모으는 블록 반경, 최소 일치 블록 수, 역방향 정밀 탐색 반경
   float meBias, meZeroC, meZeroF;   // 모션 추정: 벡터 크기당 비용(sig0 배수), 0 이 아닌 벡터의 추가 비용(sig0 배수; 거친/정밀 단계). 노이즈가 정지 영역에 가짜 모션을 만들지 못하게 한다
   float dctw, dctK, dctBeta, dctLow, dctR, dctRA, dctRG; int dctStep;   // 8x8 DCT 위너(공간 2단계, 방향 구분): 사용(>0), 노이즈 배수, 부분 노이즈 복원 beta, 파일럿에서 가져오는 저주파 계수(u+v < dctLow), 블록 간격(px, 2 또는 4)
@@ -100,10 +101,12 @@ inline void ycrcb_sigma(const float opp[3], float out[3]) {
   for (int r = 0; r < 3; ++r) { double v = 0; for (int c = 0; c < 3; ++c) { double t = 0; for (int k = 0; k < 3; ++k) t += rows[r][k] * A[k][c]; v += t * t * (double)opp[c] * opp[c]; } out[r] = (float)std::sqrt(v); }
 }
 inline bool noise_view_only(const Params& P) { return P.view >= 4 && P.nvSrc == 0; }   // 입력 프레임의 채널 노이즈 보기: 노이즈 처리 단계를 모두 건너뛴다
+// 거친 탐색 범위가 늘어나는 최대 프레임 간격 배수 (프레임당 속도 +-motion 을 dt 배까지 허용)
+inline int mv_dt_cap(const Params& P) { return std::max(1, std::min(P.mvDt, P.radius)); }
 inline int halo_for(const Params& P) {
   if (noise_view_only(P)) return NR_NVR + 2;
   int h = P.view >= 4 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
-  if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0); if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) + 3 + 2; }
+  if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0); if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)
