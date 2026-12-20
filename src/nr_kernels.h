@@ -14,6 +14,7 @@
   #define expf(v) exp(v)
   #define fminf(p, q) fmin(p, q)
   #define fmaxf(p, q) fmax(p, q)
+  #define NR_F2U(v) as_uint(v)
   typedef long nr_i64;
 #elif defined(__METAL_VERSION__)
   #define GP device
@@ -26,20 +27,25 @@
   #define expf(v) exp(v)
   #define fminf(p, q) fmin(p, q)
   #define fmaxf(p, q) fmax(p, q)
+  #define NR_F2U(v) as_type<uint>(v)
   typedef long nr_i64;
 #else
   #include <math.h>
   #include <stdlib.h>
+  #include <string.h>
   #include "nr_kargs.h"
   #define GP
   #define PV
   typedef long long nr_i64;
   #if defined(__CUDACC__)
     #define NR_FN __device__ __forceinline__
+    #define NR_F2U(v) __float_as_uint(v)
     #define NR_KERNEL(name) extern "C" __global__ void name(float* arena, const char* sC, const char* sF, char* dst, KArgs a)
     #define NR_BEGIN { int x = blockIdx.x * blockDim.x + threadIdx.x; int y = blockIdx.y * blockDim.y + threadIdx.y;
   #else
     #define NR_FN static inline
+    static inline unsigned nr_f2u_host(float f) { unsigned u; memcpy(&u, &f, 4); return u; }
+    #define NR_F2U(v) nr_f2u_host(v)
     #define NR_KERNEL(name) static void name(int x, int y, float* arena, const char* sC, const char* sF, char* dst, const KArgs& a)
     #define NR_BEGIN {
   #endif
@@ -49,7 +55,10 @@
 #define NR_GUARD if (x >= a.i[I_W] || y >= a.i[I_H]) return;
 
 NR_FN int nr_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
-NR_FN float nr_vf(float x, int mode) { if (mode == 0) return x; return x >= 0.0f ? sqrtf(x + 0.00390625f) - 0.0625f : x * 8.0f; }
+/* NaN / Inf in a source pixel (a host node can produce them) would poison every statistic and spread over the whole frame: read them as 0.
+   Tests the exponent bits, so it also holds where the compiler assumes finite math (Metal fast-math). Finite values pass through unchanged. */
+NR_FN float nr_fin(float x) { return (NR_F2U(x) & 0x7f800000u) == 0x7f800000u ? 0.0f : x; }
+NR_FN float nr_vf(float x, int mode) { x = nr_fin(x); if (mode == 0) return x; return x >= 0.0f ? sqrtf(x + 0.00390625f) - 0.0625f : x * 8.0f; }
 NR_FN float nr_vi(float y, int mode) { if (mode == 0) return y; return y >= 0.0f ? (y + 0.0625f) * (y + 0.0625f) - 0.00390625f : y * 0.125f; }
 /* orthonormal opponent transform: white noise variance is preserved */
 NR_FN void nr_rgb2ycc(float r, float g, float b, PV float* y, PV float* c1, PV float* c2) {

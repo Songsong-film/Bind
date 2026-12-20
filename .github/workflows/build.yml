@@ -60,6 +60,8 @@ jobs:
           ./nr_noiseview_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_deblock_test tests/nr_deblock_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           ./nr_deblock_test
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_nonfinite_test tests/nr_nonfinite_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_nonfinite_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_cpu.cpp src/nr_pipeline.cpp   # 실촬영 평가 도구: 컴파일만 확인 (데이터는 tools/fetch_real_noise.py 로 받아 수동 실행)
 
   # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)
