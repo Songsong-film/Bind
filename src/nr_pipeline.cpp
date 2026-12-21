@@ -190,12 +190,12 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       KArgs a = mk(); a.i[I_STRIDE] = stride; a.i[I_COLS] = cols; a.i[I_MODE] = P.gammaMode;
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q];
-      a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax;
+      a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax; a.f[F_FWDG] = 4.f * K.tgQ;
       a.i[I_STAT] = (int)(offStat + (size_t)f * rows * NR_STATROW); setImg(a, I_SRC_C, cen); setImg(a, I_SRC_F, fr[f]);
       be.launch(K_STATS, 1, rows, a, arena, cen.data, fr[f].data, arena);
     }
     KArgs a = mk(); a.i[I_ROWS] = rows; a.i[I_COLS] = cols; a.i[I_STAT] = (int)offStat; a.i[I_INFO] = (int)offInfo;
-    a.i[I_REPEAT] = P.repeatRate > 0.f ? 1 : 0; a.f[F_FFLICK] = P.frameFlicker; a.f[F_TQ] = K.tQ; a.f[F_TGQ] = K.tgQ; a.f[F_SCMAX] = P.tScMax;
+    a.i[I_REPEAT] = P.repeatRate > 0.f ? 1 : 0; a.f[F_FFLICK] = P.frameFlicker; a.f[F_TQ] = K.tQ; a.f[F_TGQ] = K.tgQ; a.f[F_SCMAX] = P.tScMax; a.f[F_FWG] = P.tFrameW;
     for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
     be.launch(K_STATFIN, nNb, 1, a, arena, arena, arena, arena);
   }

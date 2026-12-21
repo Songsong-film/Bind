@@ -5,8 +5,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 
 /* per-frame statistics layout (floats): one sample row = sums of d, d^2 (3+3) + two patch-distance histograms; the per-frame info table follows the rows */
 #define NR_HBINS 16
-#define NR_STATROW (6 + 2 * NR_HBINS)
-#define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance */
+#define NR_STATROW (6 + 4 * NR_HBINS)   /* + own high-pass energy histograms of the centre and of the frame */
+#define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance; +5 weight factor from the frame's own noise level; +6 its noise power relative to the centre */
 
 /* integer slots */
 #define I_W 0        /* launch grid width / height (set by backend) */
@@ -108,6 +108,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DCTR 180   /* DCT Wiener: expected residual noise power of the pilot (fraction of s_k^2), subtracted from P_k^2 before the gain */
 #define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
 #define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */
+#define F_FWDG F_DTHR  /* k_stats: the own-noise histograms take samples whose guide distance is below this (same content in both frames) */
+#define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
 #define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */
 #define I_MCAP I_STEP     /* k_mec: largest total coarse vector (1/4-res px) when a prediction is used */

@@ -9,6 +9,7 @@ namespace nr {
 // 설정 키: gamma(0/1) lumaNR chromaNR (%) temporal(0..6) detail(%) sharpen(%) blend(%) quality(0 Fast/1 Balanced/2 High)
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
+//          tFrameW(0..2) 프레임별 노이즈 수준 가중의 지수 (1 = 역분산, 0 = 끔)
 //          mvDt(0..6) 빠른 패닝: 먼 이웃 프레임의 모션 탐색 범위를 프레임 간격에 비례해 넓힌다 (최대 배수, 0/1 = 끔)
 //          deblock(0/1) 압축 블록 격자 디블로킹(색차), dbKY dbKC
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
@@ -67,6 +68,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 순/역 모션 일관성: 순방향(센터->이웃)과 역방향(이웃->센터) 블록 벡터가 서로 되돌아오는 곳만 진짜 움직임으로 보고, 그 벡터를 주변(fbRad 블록) 평탄 블록의
   // 기본 벡터로 쓴다(정지 장면의 0 벡터 자리). 노이즈만 있는 평탄부는 블록 SAD 로 벡터를 못 정해 패닝에서도 0 벡터로 평균하며 저주파가 번졌다. 일치하는 벡터가 없으면 0 이라 정지 장면은 그대로.
   P.mvDt = (int)kv_d(kv, "mvDt", 3);
+  P.tFrameW = (float)kv_d(kv, "tFrameW", 1.0);
   P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
   // 8x8 DCT 위너(dctw): NLM + 웨이블릿 결과를 파일럿으로 삼아, 시간 필터 결과를 겹치는 8x8 DCT 계수마다 위너 이득으로 다시 거른다(Balanced 4px, High 2px 간격).

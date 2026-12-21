@@ -106,7 +106,7 @@ NR_FN int nr_hbin(float D) {
 NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
   int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
   float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
-  float hr[NR_HBINS], hg[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; }
+  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; }
   const int hist = a.f[F_SCMAX] > 0.0f && (y & 1) == 0;   /* a quarter of the sample grid is plenty for a quantile (every 2nd row, every 2nd column) */
   int gy = a.i[I_SRC_C + 1] + y * stride;
   for (int ci = 0; ci < cols; ++ci) {
@@ -118,13 +118,21 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
     for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
     if (hist && (ci & 1) == 0) {
       float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
+      float yc9[9], yf9[9];                               /* luma of each frame on the centre 3x3: its own high-pass energy measures the frame's noise level */
       for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
         GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3, gy + j - 3); float u[3], w[3];
         nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
         nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
         for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
+        if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
       }
       float sc = NR_CURVE_AT(c[0] * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
+      float own, ownC, ownF;
+      {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
+        float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
+        float ec = 0.0f, ef = 0.0f; for (int k = 0; k < 9; ++k) { float e = yc9[k] - mc, q = yf9[k] - mf; ec += e * e; ef += q * q; }
+        own = (1.0f / 9.0f) * a.f[F_INV] * is2; ownC = ec * own; ownF = ef * own;
+      }
       float D = 0.0f;
       for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
         float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
@@ -140,10 +148,11 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
       gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
       float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
       hr[nr_hbin(D)] += 1.0f; hg[nr_hbin(DG)] += 1.0f;
+      if (DG < a.f[F_FWDG]) { hc[nr_hbin(ownC)] += 1.0f; hf[nr_hbin(ownF)] += 1.0f; }   /* own noise only where both frames show the same content (no motion, no blur change) */
     }
   }
   GP float* o = arena + a.i[I_STAT] + y * NR_STATROW; for (int k = 0; k < 6; ++k) o[k] = s[k];
-  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; }
+  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; o[6 + 2 * NR_HBINS + k] = hc[k]; o[6 + 3 * NR_HBINS + k] = hf[k]; }
 NR_END
 
 /* quantile (25%) of a log-binned histogram, interpolated in the log domain */
@@ -159,10 +168,13 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
   int f = x + 1, rows = a.i[I_ROWS];
   GP const float* st = arena + a.i[I_STAT] + f * rows * NR_STATROW;
   float s1[3], s2[3]; for (int k = 0; k < 3; ++k) { s1[k] = 0.0f; s2[k] = 0.0f; }
-  float hr[NR_HBINS], hg[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; }
+  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; }
   for (int r = 0; r < rows; ++r) {
     for (int k = 0; k < 3; ++k) { s1[k] += st[r * NR_STATROW + k]; s2[k] += st[r * NR_STATROW + 3 + k]; }
-    for (int k = 0; k < NR_HBINS; ++k) { hr[k] += st[r * NR_STATROW + 6 + k]; hg[k] += st[r * NR_STATROW + 6 + NR_HBINS + k]; }
+    for (int k = 0; k < NR_HBINS; ++k) {
+      hr[k] += st[r * NR_STATROW + 6 + k]; hg[k] += st[r * NR_STATROW + 6 + NR_HBINS + k];
+      hc[k] += st[r * NR_STATROW + 6 + 2 * NR_HBINS + k]; hf[k] += st[r * NR_STATROW + 6 + 3 * NR_HBINS + k];
+    }
   }
   float n = (float)rows * (float)a.i[I_COLS], dg = 0.0f;
   GP float* info = arena + a.i[I_INFO] + f * NR_INFO_STRIDE;
@@ -178,6 +190,18 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
     sr = sr < 1.0f ? 1.0f : (sr > a.f[F_SCMAX] ? a.f[F_SCMAX] : sr); sg = sg < 1.0f ? 1.0f : (sg > a.f[F_SCMAX] ? a.f[F_SCMAX] : sg);
   }
   info[0] = use ? sr : 0.0f; info[4] = sg;
+  /* per-frame noise level: some sources carry a different amount of noise in some frames (a camera that every 15th frame keeps twice the
+     fine noise, I/P/B frames of a long-GOP codec). The noise power of the frame relative to the centre (ratio of the low quantiles of the
+     own 3x3 luma variance) gives the averaging weight power^-F_FWG (inverse variance at 1) and, in k_temporal, the residual noise. */
+  float rel = 1.0f, fw = 1.0f;
+  if (a.f[F_FWG] > 0.0f && a.f[F_SCMAX] > 0.0f) {
+    float hn = 0.0f; for (int k = 0; k < NR_HBINS; ++k) hn += hc[k];
+    if (hn > 0.0f) {
+      rel = nr_hq25(hf, hn) / nr_hq25(hc, hn); rel = rel < 0.25f ? 0.25f : (rel > 4.0f ? 4.0f : rel);
+      fw = expf(-a.f[F_FWG] * logf(rel));
+    }
+  }
+  info[5] = fw; info[6] = rel;
 NR_END
 
 NR_FN float nr_median(PV float* v, int n) {
@@ -360,6 +384,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * is2, inv2 = a.f[F_INV + 2] * is2;
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
   float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
+  float relv[13];
   int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME]; int useFB = a.i[I_MVP] > 0;
   int guideOff = a.i[I_TGD]; int useG = guideOff > 0;     /* guide matching: offsets are chosen on lightly blurred luma, so the choice barely depends on the noise of the averaged samples */
   GP const float* gcen = arena + guideOff;
@@ -415,10 +440,16 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
     if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
+    float rel = info[(n + 1) * NR_INFO_STRIDE + 6];      /* noise power of this frame relative to the centre */
+    wt *= info[(n + 1) * NR_INFO_STRIDE + 5];
     acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
-    ws += wt; w2 += wt * wt;
+    ws += wt; w2 += wt * wt * rel;
+    if (used <= 12) relv[used - 1] = rel;
   }
-  float g = sqrtf(w2) / ws;
+  /* residual noise in units of the profile: the profile describes a typical frame, so the centre's own noise power is 1 / median(relative powers) */
+  float med = 1.0f;
+  if (used > 0) { relv[used < 12 ? used : 12] = 1.0f; med = nr_median(relv, (used < 12 ? used : 12) + 1); }
+  float g = sqrtf(w2 / med) / ws;
   GP float* out = arena + a.i[I_C];
   out[i] = c0 + amount * (acc0 / ws - c0); out[px + i] = c1 + amount * (acc1 / ws - c1); out[2 * px + i] = c2 + amount * (acc2 / ws - c2);
   arena[a.i[I_G] + i] = 1.0f - amount * (1.0f - g);
