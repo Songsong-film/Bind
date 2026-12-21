@@ -105,8 +105,8 @@ int main(int argc, char** argv) {
     if (!read_nrpf(dir + "/" + r.ref, ref)) { std::fprintf(stderr, "cannot read %s\n", r.ref.c_str()); continue; }
     if (in.w != ref.w || in.h != ref.h) continue;
     const int W = in.w, H = in.h, M = 24; match_ref(in, ref);
-    float sg[3][kBands], cv[8]; std::string err; ImgRef src{ in.rgba.data(), W * 16, 0, 0, W, H };
-    if (!analyze_cpu(src, 0, sg, cv, err)) { std::fprintf(stderr, "%s: analyze: %s\n", r.id.c_str(), err.c_str()); continue; }
+    float sg[3][kBands], cv[8]; std::string err; ImgRef src{ in.rgba.data(), W * 16, 0, 0, W, H }; ProfileInfo pinfo;
+    if (!analyze_cpu(src, 0, sg, cv, err, nullptr, nullptr, nullptr, 0, &pinfo)) { std::fprintf(stderr, "%s: analyze: %s\n", r.id.c_str(), err.c_str()); continue; }
     auto effY = [&](const float s[3][kBands]) { float e[3][kBands]; for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) e[c][b] = s[c][b];
       if (coef.capSigma) cap_coarse_sigma(e); double a = 0; for (int b = 0; b < kBands; ++b) a += (double)e[0][b] * e[0][b]; return std::sqrt(a); };   // auto_tune 이 보는 루마 σ (단일 프레임)
     double sY = effY(sg), s2 = 0, tv = std::min(1.0, std::max(coef.still.tMin, std::log2(std::max(1e-6, sY) / coef.still.sRef) / coef.still.tDiv));
@@ -117,13 +117,13 @@ int main(int argc, char** argv) {
           std::printf("   | Cb est:"); for (int b = 0; b < kBands; ++b) std::printf(" %6.3f", sg[1][b] * 100); std::printf("   true:"); for (int b = 0; b < kBands; ++b) std::printf(" %6.3f", tsg[1][b] * 100); std::printf("\n"); } } }
     if (oracle) {   // 상한 측정용: 프로파일을 추정하지 않고 (노이즈 - 기준) 차이 영상에서 잰 "실제" 노이즈 값을 쓴다
       std::vector<float> nz((size_t)W * H * 4, 1.f); for (size_t i = 0; i < (size_t)W * H; ++i) for (int c = 0; c < 3; ++c) nz[i * 4 + c] = in.rgba[i * 4 + c] - ref.rgba[i * 4 + c];
-      ImgRef nr0{ nz.data(), W * 16, 0, 0, W, H }; std::string e2; if (analyze_cpu(nr0, 0, sg, cv, e2)) { s2 = 0; for (int b = 0; b < kBands; ++b) s2 += (double)sg[0][b] * sg[0][b]; sY = std::sqrt(s2);   /* 순수 노이즈 영상: 상한 불필요 */ tv = std::min(1.0, std::max(coef.still.tMin, std::log2(std::max(1e-6, sY) / coef.still.sRef) / coef.still.tDiv)); } }
+      ImgRef nr0{ nz.data(), W * 16, 0, 0, W, H }; std::string e2; if (analyze_cpu(nr0, 0, sg, cv, e2, nullptr, nullptr, nullptr, 0, &pinfo)) { s2 = 0; for (int b = 0; b < kBands; ++b) s2 += (double)sg[0][b] * sg[0][b]; sY = std::sqrt(s2);   /* 순수 노이즈 영상: 상한 불필요 */ tv = std::min(1.0, std::max(coef.still.tMin, std::log2(std::max(1e-6, sY) / coef.still.sRef) / coef.still.tDiv)); } }
     Plane pin[3], pref[3]; planes(in, pin); planes(ref, pref); std::vector<Plane> bin[3], bref[3];
     bin[0] = bands(pin[0], W, H, 3); bref[0] = bands(pref[0], W, H, 3); for (int c = 1; c < 3; ++c) { bin[c] = bands(pin[c], W, H, 4); bref[c] = bands(pref[c], W, H, 4); }
     AutoTune at = auto_tune(sg, false, coef);
     for (auto& combo : combos) {
       KV kv; kv["temporal"] = "0"; kv["lumaNR"] = std::to_string(at.lumaNR); kv["chromaNR"] = std::to_string(at.chromaNR); kv["detail"] = std::to_string(at.detail);
-      kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8);
+      kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); kv["curveC"] = floats_to_str(pinfo.curveC, 8);
       for (size_t g = 0; g < grid.size(); ++g) kv[grid[g].first] = std::to_string(combo[g]);
       for (auto& p : user) kv[p.first] = p.second;
       RenderJob J; params_from_settings(kv, J.P); J.nFrames = 1; J.centerIdx = 0; J.frames[0] = src; std::vector<float> o((size_t)W * H * 4, 1.f); J.dst = ImgRef{ o.data(), W * 16, 0, 0, W, H }; J.rx2 = W; J.ry2 = H;

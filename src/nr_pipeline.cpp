@@ -189,7 +189,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     for (int f = 1; f < nU; ++f) {
       KArgs a = mk(); a.i[I_STRIDE] = stride; a.i[I_COLS] = cols; a.i[I_MODE] = P.gammaMode;
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
-      for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q];
+      for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; }
       a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax; a.f[F_FWDG] = 4.f * K.tgQ;
       a.i[I_STAT] = (int)(offStat + (size_t)f * rows * NR_STATROW); setImg(a, I_SRC_C, cen); setImg(a, I_SRC_F, fr[f]);
       be.launch(K_STATS, 1, rows, a, arena, cen.data, fr[f].data, arena);
@@ -242,7 +242,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oEnd = oGd + (tg ? nU * px : 0);
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
-      for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q]; a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
+      for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; } a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
 
     for (int s = 0; s < nU; ++s) {
       KArgs a = base(0); a.i[I_GX0] = ex0; a.i[I_GY0] = ey0; a.i[I_A] = oFr + 3 * s * px; setImg(a, I_SRC_F, fr[s]);

@@ -30,6 +30,7 @@ struct Params {
   float nvPos;                   // 세 패널 보기: 패널에 보여 줄 세로 띠의 가로 위치 (0 왼쪽 .. 1 오른쪽)
   int   nvLabel;                 // 채널 노이즈 보기에 Y / Cr / Cb 글자 표시 (프로파일러 창은 자체 글자를 쓰므로 0)
   float curve[8];                // 밝기(루마 0..1, 8점)별 노이즈 배율. 0이면 모두 1로 간주
+  float curveC[8];               // 색차 노이즈의 밝기 곡선 (같은 형식). 0이면 루마 곡선을 쓴다 (색 곡선이 없는 예전 프로파일)
   float detail;                  // 디테일 보호 0..1 (구조가 뚜렷한 곳은 수축을 줄임)
   int   motionRange;             // 모션 탐색 범위(px): 0=끔, 8/16/32
   int   nlm;                     // 공간 NLM 탐색 반경(0=끔)
@@ -70,6 +71,8 @@ inline void finalize_params(Params& P) {
   for (int c = 0; c < 3; ++c) { double s = 0; for (int b = 0; b < kBands; ++b) s += (double)P.sigma[c][b] * P.sigma[c][b]; P.sig0[c] = (float)std::sqrt(s); }
   bool allZero = true; for (int i = 0; i < 8; ++i) if (P.curve[i] != 0.f) allZero = false;
   if (allZero) for (int i = 0; i < 8; ++i) P.curve[i] = 1.f;
+  bool cZero = true; for (int i = 0; i < 8; ++i) if (P.curveC[i] != 0.f) cZero = false;
+  if (cZero) for (int i = 0; i < 8; ++i) P.curveC[i] = P.curve[i];
   // 레벨2 블러([1 4 6 4 1]/16 을 간격 1, 2로 연속 적용)의 2D 노이즈 이득과 중앙차분(±2px) 기울기 노이즈 단위
   const double k1[5] = { 1.0 / 16, 4.0 / 16, 6.0 / 16, 4.0 / 16, 1.0 / 16 };
   double comb[13] = {0}; for (int i = 0; i < 5; ++i) for (int j = 0; j < 5; ++j) comb[i + 2 * j] += k1[i] * k1[j];

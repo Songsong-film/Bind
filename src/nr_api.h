@@ -63,7 +63,7 @@ std::unique_ptr<Backend> make_metal_backend(void* mtlCommandQueue, std::string& 
 // roi: nullptr이면 전체 프레임, 아니면 {x1,y1,x2,y2} (이미지 좌표, 최소 128x128). curveOut: 밝기(루마 0..1, 8점)별 노이즈 배율(중앙값=1)
 // usedBlocks: 프로파일에 쓰인 128x128 블록 좌상단 (x,y) 쌍들.
 // neighbors: 이웃 프레임(같은 크기, 호스트 메모리)을 주면 프레임 간 차이로 노이즈를 측정한다(질감/구조에 오염되지 않음. 권장).
-struct ProfileInfo { bool temporal = false; int blocks = 0; float spatialTotal = 0, temporalTotal = 0; };
+struct ProfileInfo { bool temporal = false; int blocks = 0; float spatialTotal = 0, temporalTotal = 0; float curveC[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; };   // curveC: 색차 노이즈의 밝기 곡선 (0 = 없음)
 bool analyze_cpu(const ImgRef& hostImg, int gammaMode, float sigmaOut[3][kBands], float curveOut[8], std::string& err, const int* roi = nullptr, std::vector<int>* usedBlocks = nullptr,
                  const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
 }
