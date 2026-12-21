@@ -146,7 +146,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   if (rw <= 0 || rh <= 0) return true;
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
-  const int planes = nvOnly ? 3 : 3 * nU + 19 + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);
+  const int planes = nvOnly ? 3 : 3 * nU + 19 + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
   const bool useME = P.motionRange > 0 && nNb > 0;
   const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
@@ -190,12 +190,12 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       KArgs a = mk(); a.i[I_STRIDE] = stride; a.i[I_COLS] = cols; a.i[I_MODE] = P.gammaMode;
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       for (int q = 0; q < 8; ++q) a.f[F_CURVE + q] = P.curve[q];
-      a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax;
+      a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax; a.f[F_FWDG] = 4.f * K.tgQ;
       a.i[I_STAT] = (int)(offStat + (size_t)f * rows * NR_STATROW); setImg(a, I_SRC_C, cen); setImg(a, I_SRC_F, fr[f]);
       be.launch(K_STATS, 1, rows, a, arena, cen.data, fr[f].data, arena);
     }
     KArgs a = mk(); a.i[I_ROWS] = rows; a.i[I_COLS] = cols; a.i[I_STAT] = (int)offStat; a.i[I_INFO] = (int)offInfo;
-    a.i[I_REPEAT] = P.repeatRate > 0.f ? 1 : 0; a.f[F_FFLICK] = P.frameFlicker; a.f[F_TQ] = K.tQ; a.f[F_TGQ] = K.tgQ; a.f[F_SCMAX] = P.tScMax;
+    a.i[I_REPEAT] = P.repeatRate > 0.f ? 1 : 0; a.f[F_FFLICK] = P.frameFlicker; a.f[F_TQ] = K.tQ; a.f[F_TGQ] = K.tgQ; a.f[F_SCMAX] = P.tScMax; a.f[F_FWG] = P.tFrameW;
     for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
     be.launch(K_STATFIN, nNb, 1, a, arena, arena, arena, arena);
   }
@@ -267,6 +267,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         b.i[I_A] = oD; b.i[I_B] = oGd + s2 * px; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
       }
     }
+    // 먼 프레임(센터와의 간격 > tFar): 정지·느린 장면에서 평균할 프레임 수를 늘리는 용도. 기본 벡터 0 에서 패치가 맞는 화소만 쓰이고 모션 추정은 하지 않는다
+    int farMask = 0;
+    if (P.tFar > 0) for (int n = 1; n < nU; ++n) if (std::abs(frIdx[n] - J.centerIdx) > P.tFar) farMask |= 1 << (n - 1);
     if (useME) {                                                // 모션 추정: 1/4 해상도 거친 탐색 -> 풀해상도 정밀 탐색
       const int mrc = mv_radius_coarse(P);
       for (int s2 = 0; s2 < nU; ++s2) {
@@ -286,6 +289,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       }
       for (int oi = 0; oi < nNb; ++oi) {
         const int n = order[oi];
+        if ((farMask >> (n - 1)) & 1) continue;                  // 먼 프레임: 모션 추정 없이 정지 내용만 평균한다
         KArgs a = base(0); a.i[I_A] = oDS; a.i[I_B] = oDS + n * dsPx; a.i[I_C] = oMVC + (n - 1) * cbw * cbh * 2;
         a.i[I_DSW] = dsw; a.i[I_DSH] = dsh; a.i[I_MRC] = mrc; a.i[I_CBW] = cbw; a.f[F_MEBIAS] = P.meBias * P.sig0[0]; a.f[F_MEZERO] = P.meZeroC * P.sig0[0];
         a.i[I_MCAP] = mrc * std::max(1, std::min(dtOf[n], dtCap));
@@ -310,7 +314,19 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     }
     {
       KArgs a = base(0); a.i[I_A] = cenOff; a.i[I_NB] = oFr + 3 * px; a.i[I_NN] = nNb; a.i[I_C] = oT; a.i[I_G] = oG; a.i[I_M] = oM; a.i[I_SEARCH] = P.searchR;
-      a.i[I_ME] = useME ? 1 : 0; a.i[I_MVF] = oMVF; a.i[I_BW] = bw; a.i[I_BH] = bh;
+      a.i[I_ME] = useME ? 1 : 0; a.i[I_MVF] = oMVF; a.i[I_BW] = bw; a.i[I_BH] = bh; a.i[I_TFAR] = farMask;
+      if (farMask) {                                            // 먼 프레임: 같은 쪽에서 가장 먼 가까운 프레임을 기준으로, 그 프레임이 쓴 오프셋을 간격 비율로 늘린다
+        for (int q = 0; q < 12; ++q) a.i[I_TFARP + q] = 0;
+        a.i[I_TFARREF] = -1; a.i[I_TFARREF + 1] = -1;
+        for (int n = 1; n < nU; ++n) {
+          if (!((farMask >> (n - 1)) & 1)) continue;
+          const int dn = frIdx[n] - J.centerIdx; int m = 0, dm = 0;
+          for (int k = 1; k < nU; ++k) { const int dk = frIdx[k] - J.centerIdx; if (!((farMask >> (k - 1)) & 1) && (dk > 0) == (dn > 0) && std::abs(dk) > dm) { dm = std::abs(dk); m = k; } }
+          if (m > 0) { a.i[I_TFARP + (n - 1) / 2] |= ((m - 1) | (std::abs(dn) << 5) | (dm << 10)) << (((n - 1) & 1) * 15); a.i[I_TFARREF + (dn > 0 ? 1 : 0)] = m - 1; }
+        }
+        if (useME) { a.i[I_DS] = oDS; a.i[I_DSW] = dsw; a.i[I_DSH] = dsh; } else a.i[I_DS] = 0;
+        a.f[F_TFARR] = P.tFarR; a.f[F_TFARS] = P.tFarS;
+      }
       if (fb) a.i[I_MVP] = oMVP;                                 // 기본 벡터 (순/역 일치 벡터 전파)
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       // 가중치 = exp(-max(0, D - D0) / tau). 흰 노이즈에서 D0 = 2, tau = 0.5 (이전 값)와 같고, 상관된 노이즈는 분포 폭에 맞춰 넓어진다.
