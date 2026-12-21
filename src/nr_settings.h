@@ -70,6 +70,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 기본 벡터로 쓴다(정지 장면의 0 벡터 자리). 노이즈만 있는 평탄부는 블록 SAD 로 벡터를 못 정해 패닝에서도 0 벡터로 평균하며 저주파가 번졌다. 일치하는 벡터가 없으면 0 이라 정지 장면은 그대로.
   P.mvDt = (int)kv_d(kv, "mvDt", 3);
   P.tFrameW = (float)kv_d(kv, "tFrameW", 1.0);
+  // 타일 지배 모션(패닝): 평탄 블록은 주변에 일치 벡터가 없어 0 벡터로 평균했다(패닝에서 번짐/평균 실패). 질감 부분이 정하는 영상 전체의 움직임을
+  // 그 자리의 기본 벡터로 쓴다. 고정 촬영에서 움직이는 물체 하나는 배경의 약한 질감이 0 을 선호해 걸러진다(mvGlobZ)
+  P.mvGlob = (float)kv_d(kv, "mvGlob", 0.97); P.mvGlobZ = (float)kv_d(kv, "mvGlobZ", 4.0);
   P.tFar = (int)kv_d(kv, "tFar", 4);
   P.tFarR = (float)kv_d(kv, "tFarR", 2.5);
   P.tFarS = (float)kv_d(kv, "tFarS", 0.1);

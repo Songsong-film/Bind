@@ -237,7 +237,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oDB = oS + px;                                   // w2 전용: 레벨별 오라클 계수
     // 순/역 검사(fb)용: 역방향 벡터, 역방향 거친 벡터, 일치한 벡터(1차), 기본 벡터. 시간 필터가 끝날 때까지 비어 있는 작업 평면 oD(3 평면)를 빌린다
     const int oMVB = oD, oMVBC = oMVB + nNb * bw * bh * 2, oMVK = oMVBC + cbw * cbh * 2, oMVP = oMVK + bw * bh * 2;
-    if (fb && oMVP + nNb * bw * bh * 2 > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
+    const int oMVG = oMVP + nNb * bw * bh * 2, oMVGS = oMVG + nNb * 4;   // 타일 지배 모션 (이웃마다 gx, gy, valid, -), 그 계산용 임시 공간
+    if (fb && oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5 + bw * bh > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
     const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oEnd = oGd + (tg ? nU * px : 0);
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
@@ -307,6 +308,29 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
           be.launch(K_MEF, bw, bh, g, arena, arena, arena, arena);
           KArgs k = base(0); k.i[I_BW] = bw; k.i[I_BH] = bh; k.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2; k.i[I_MVB] = oMVB + (n - 1) * bw * bh * 2; k.f[F_FBTOL] = P.fbTol;
           k.i[I_FIRST] = 1; k.i[I_C] = oMVK; be.launch(K_MVPRED, bw, bh, k, arena, arena, arena, arena);
+          if (P.mvGlob > 0.f) {   // 타일의 지배 모션(패닝): 후보 벡터(일치 블록 벡터 빈도 상위, 가까운 프레임의 지배 모션 x 간격비)를 영상 전체 루마 차이 분산으로 고른다
+            KArgs gk = base(0); gk.i[I_BW] = bw; gk.i[I_BH] = bh; gk.i[I_B] = oMVGS; gk.i[I_C] = oMVG + (n - 1) * 4; gk.f[F_MVGSH] = P.mvGlob;
+            gk.i[I_FIRST] = 2; gk.i[I_A] = oMVK; gk.i[I_M] = predN[n] > 0 ? oMVG + (predN[n] - 1) * 4 : 0; gk.f[F_MPS] = predS[n];
+            gk.i[I_OX] = std::max(0, (cen.x1 - ex0 + 15) / 16); gk.i[I_OY] = std::max(0, (cen.y1 - ey0 + 15) / 16); gk.i[I_STEP] = std::min(bw, (cen.x2 - ex0) / 16); gk.i[I_RAD] = std::min(bh, (cen.y2 - ey0) / 16);
+            gk.i[I_NB] = 0;
+            if (predN[n] == 0) {   // 각 쪽의 가장 가까운 프레임: 1/4 해상도 전체 이동 탐색(블록 탐색 범위 밖의 빠른 패닝). 먼 프레임은 이 결과를 간격비로 늘린 후보를 쓴다
+              KArgs d5 = gk; d5.i[I_FIRST] = 5; d5.i[I_A] = oDS; d5.i[I_NB] = oDS + n * dsPx; d5.i[I_B] = oMVGS + NR_MVG_SCR + 4; d5.i[I_DSW] = dsw;
+              d5.i[I_OX] = std::max(0, cen.x1 - ex0); d5.i[I_OY] = std::max(0, cen.y1 - ey0); d5.i[I_STEP] = std::min(ew, cen.x2 - ex0); d5.i[I_RAD] = std::min(eh, cen.y2 - ey0);
+              be.launch(K_MVPRED, 2 * NR_MVG_DSR + 1, 2 * NR_MVG_DSR + 1, d5, arena, arena, arena, arena);
+              gk.i[I_NB] = oMVGS + NR_MVG_SCR + 4;
+            }
+            be.launch(K_MVPRED, 1, 1, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 3; gk.i[I_A] = oFr; gk.i[I_NB] = oFr + 3 * n * px;
+            gk.i[I_OX] = std::max(0, cen.x1 - ex0); gk.i[I_OY] = std::max(0, cen.y1 - ey0); gk.i[I_STEP] = std::min(ew, cen.x2 - ex0); gk.i[I_RAD] = std::min(eh, cen.y2 - ey0);
+            be.launch(K_MVPRED, NR_MVG_NC, NR_MVG_CH, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 4; be.launch(K_MVPRED, 1, 1, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 8; be.launch(K_MVPRED, 1, 1, gk, arena, arena, arena, arena);   // 다듬기: 최선 후보 +-2 화소
+            gk.i[I_FIRST] = 3; be.launch(K_MVPRED, NR_MVG_NC, NR_MVG_CH, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 4; be.launch(K_MVPRED, 1, 1, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 6; gk.i[I_M] = oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5; be.launch(K_MVPRED, bw, bh, gk, arena, arena, arena, arena);
+            gk.i[I_FIRST] = 7; gk.f[F_MVGZ] = P.mvGlobZ; be.launch(K_MVPRED, 1, 1, gk, arena, arena, arena, arena);
+            k.i[I_G] = oMVG + (n - 1) * 4;
+          }
           k.i[I_FIRST] = 0; k.i[I_A] = oMVK; k.i[I_C] = oMVP + (n - 1) * bw * bh * 2; k.i[I_RAD] = std::max(0, P.fbRad); k.i[I_STEP] = std::max(1, P.fbMin);
           be.launch(K_MVPRED, bw, bh, k, arena, arena, arena, arena);
         }

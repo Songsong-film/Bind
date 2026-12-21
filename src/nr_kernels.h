@@ -371,10 +371,150 @@ NR_FN int nr_fbErr(GP const float* mvb, int bw, int bh, int tx, int ty, int vx, 
    I_FIRST = 1: MVF = forward vectors, MVB = backward vectors, C = out: the vector if it is such motion, else a "none" mark.
    I_FIRST = 0: A = pass-1 output, C = out (dx,dy): the block's own vector if it is motion, else the most common motion vector among the blocks
    within I_RAD (agreeing within 1 px, at least I_STEP of them). A pan or a moving object is carried into the flat blocks of its region, where
-   noise alone cannot pin a vector. Zero where nothing agrees (static shot, noise). */
+   noise alone cannot pin a vector. Where nothing agrees: the tile's dominant motion if I_G points at a valid one (I_FIRST = 2..8), else zero.
+   I_FIRST = 2..8: dominant motion of the tile (a pan), for flat blocks whose neighbourhood agrees on nothing. Scratch B. Image area I_OX..I_STEP x
+   I_OY..I_RAD (blocks in mode 2, px otherwise). Order: 5, 2, 3, 4, 8, 3, 4, 6, 7.
+     5 (2 NR_MVG_DSR + 1 squared): A = centre 1/4-res luma, NB = neighbour's: difference statistics of every 1/4-res shift (finds a pan the
+        block search range misses; run for the nearest frame of each side, farther ones extend its result).
+     2 (1x1): A = pass-1 output, M = nearer frame's result (0 = none) x F_MPS, NB = mode 5 output (0 = none): candidate list.
+     3 (NR_MVG_NC x NR_MVG_CH): A = centre luma, NB = neighbour luma: difference sums along each candidate.
+     4 (1x1): C = out (gx, gy, valid): the candidate with the least difference variance; valid when it moves and its variance is below
+        F_MVGSH x that of zero. Whole-image evidence: the textured part of a pan decides, flat parts only add the same noise to every candidate.
+     8 (1x1): zero and +-2 px around the result of mode 4 as the new candidate list; modes 3 and 4 run again (the candidates of mode 2 can miss
+        the exact vector by a pixel or two where block vectors are scarce).
+     6 (bw x bh): A, NB = luma, M = out: +1 / -1 where a 16x16 block clearly prefers the dominant motion / zero (difference energy, noise-calibrated).
+     7 (1x1): M = mode 6 output: valid only where clearly-preferring blocks outnumber zero-preferring ones F_MVGZ times (a still shot with one
+        moving textured object in front of a plain wall: the wall's faint texture still prefers zero). */
 #define NR_NOVEC 9999.0f
 NR_KERNEL(k_mvpred) NR_BEGIN NR_GUARD
   int bw = a.i[I_BW], bh = a.i[I_BH]; GP float* o = arena + a.i[I_C] + (y * bw + x) * 2;
+  if (a.i[I_FIRST] >= 2) {                               /* dominant motion of the tile, scratch S = I_B: [count, (vx, vy) x NR_MVG_NC], then NR_MVG_NC x NR_MVG_CH x (sum d, sum d^2, n) */
+    GP float* S = arena + a.i[I_B]; int mode = a.i[I_FIRST];
+    if (mode == 3) {                                      /* thread (candidate x, row chunk y): luma difference statistics of the whole image area along the candidate */
+      if (x >= (int)S[0]) return;
+      int w = a.i[I_EW], vx = (int)S[1 + x * 2], vy = (int)S[2 + x * 2];
+      int x0 = a.i[I_OX], y0 = a.i[I_OY], x1 = a.i[I_STEP], y1 = a.i[I_RAD];   /* image area inside the tile (px): the halo past the image edge is padding that never moves */
+      GP const float* cY = arena + a.i[I_A]; GP const float* nY = arena + a.i[I_NB];
+      float s1 = 0.0f, s2 = 0.0f, cn = 0.0f;
+      for (int yy = y0 + y * NR_MVG_ST; yy < y1; yy += NR_MVG_ST * NR_MVG_CH) {
+        int ny = yy + vy; if (ny < y0 || ny >= y1) continue;
+        for (int xx = x0 + (y & 3); xx < x1; xx += NR_MVG_ST) {
+          int nx = xx + vx; if (nx < x0 || nx >= x1) continue;
+          float d = nY[ny * w + nx] - cY[yy * w + xx]; s1 += d; s2 += d * d; cn += 1.0f;
+        }
+      }
+      GP float* o2 = S + 1 + NR_MVG_NC * 2 + (x * NR_MVG_CH + y) * 3; o2[0] = s1; o2[1] = s2; o2[2] = cn;
+      return;
+    }
+    if (mode == 5) {                                      /* thread per 1/4-res shift (x, y) - NR_MVG_DSR: the same statistics on the 1/4-res planes (A centre, NB neighbour), out to B */
+      int dw = a.i[I_DSW], R = NR_MVG_DSR, vx = x - R, vy = y - R;
+      int x0 = (a.i[I_OX] + 3) >> 2, y0 = (a.i[I_OY] + 3) >> 2, x1 = a.i[I_STEP] >> 2, y1 = a.i[I_RAD] >> 2;
+      GP const float* cY = arena + a.i[I_A]; GP const float* nY = arena + a.i[I_NB];
+      float s1 = 0.0f, s2 = 0.0f, cn = 0.0f;
+      for (int yy = y0; yy < y1; yy += 2) {
+        int ny = yy + vy; if (ny < y0 || ny >= y1) continue;
+        for (int xx = x0 + ((yy >> 1) & 1); xx < x1; xx += 2) {
+          int nx = xx + vx; if (nx < x0 || nx >= x1) continue;
+          float d = nY[ny * dw + nx] - cY[yy * dw + xx]; s1 += d; s2 += d * d; cn += 1.0f;
+        }
+      }
+      GP float* o5 = S + (y * (2 * R + 1) + x) * 3; o5[0] = s1; o5[1] = s2; o5[2] = cn;
+      return;
+    }
+    if (mode == 6) {                                      /* thread per block: does the block itself prefer zero or the dominant motion? A = centre luma, NB = neighbour's, M = out codes */
+      int w = a.i[I_EW], x0 = a.i[I_OX], y0 = a.i[I_OY], x1 = a.i[I_STEP], y1 = a.i[I_RAD];
+      GP float* cd = arena + a.i[I_M] + y * bw + x; cd[0] = 0.0f;
+      GP const float* oc = arena + a.i[I_C]; if (oc[2] < 0.5f) return;
+      int gx = (int)oc[0], gy = (int)oc[1], X = x * 16, Y = y * 16;
+      if (X < x0 || Y < y0 || X + 16 > x1 || Y + 16 > y1 || X + gx < x0 || Y + gy < y0 || X + gx + 16 > x1 || Y + gy + 16 > y1) return;
+      GP const float* cY = arena + a.i[I_A]; GP const float* nY = arena + a.i[I_NB]; GP const float* gp6 = S + NR_MVG_SCR;
+      float m0 = gp6[0], mg = gp6[1], e0 = 0.0f, eg = 0.0f;
+      for (int j = 0; j < 16; ++j) for (int i = 0; i < 16; ++i) {
+        int k = (Y + j) * w + X + i; float c = cY[k], d0 = nY[k] - c - m0, dg = nY[k + gy * w + gx] - c - mg; e0 += d0 * d0; eg += dg * dg;
+      }
+      float thr = NR_MVG_T * 32.0f * gp6[2];                /* T x the spread of a 256-sample difference of two noise sums (~ 2 sqrt(256) x noise variance) */
+      cd[0] = eg < e0 - thr ? 1.0f : (e0 < eg - thr ? -1.0f : 0.0f);
+      return;
+    }
+    if (x != 0 || y != 0) return;
+    if (mode == 7) {                                      /* the dominant motion stays valid when blocks that clearly prefer it outnumber those that clearly prefer zero F_MVGZ times */
+      GP float* oc = arena + a.i[I_C]; if (oc[2] < 0.5f) return;
+      GP const float* cd = arena + a.i[I_M]; int gp = 0, zp = 0;
+      for (int b = 0; b < bw * bh; ++b) { if (cd[b] > 0.5f) ++gp; else if (cd[b] < -0.5f) ++zp; }
+      if ((float)gp < a.f[F_MVGZ] * (float)zp || gp < 8) oc[2] = 0.0f;
+      return;
+    }
+    if (mode == 8) {                                      /* refinement: zero and +-2 px around the best candidate so far (C), for another round of modes 3, 4 */
+      GP const float* oc = arena + a.i[I_C]; int cx = (int)oc[0], cy = (int)oc[1], n = 1; S[1] = 0.0f; S[2] = 0.0f;
+      for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) { if (cx + i == 0 && cy + j == 0) continue; S[1 + n * 2] = (float)(cx + i); S[2 + n * 2] = (float)(cy + j); ++n; }
+      S[0] = (float)n;
+      return;
+    }
+    if (mode == 2) {                                      /* candidates: zero, the most frequent agreed block vectors (Misra-Gries) and their neighbours, the nearer frame's dominant motion scaled */
+      GP const float* cv = arena + a.i[I_A]; int bx0 = a.i[I_OX], by0 = a.i[I_OY], bx1 = a.i[I_STEP], by1 = a.i[I_RAD];
+      int kx[NR_MVG_TOP], ky[NR_MVG_TOP], kc[NR_MVG_TOP];
+      for (int k = 0; k < NR_MVG_TOP; ++k) kc[k] = 0;
+      for (int bj = by0; bj < by1; ++bj) for (int bi = bx0; bi < bx1; ++bi) {
+        int b = bj * bw + bi; if (cv[b * 2] == NR_NOVEC) continue;
+        int vx = (int)cv[b * 2], vy = (int)cv[b * 2 + 1], hit = -1, fr = -1;
+        for (int k = 0; k < NR_MVG_TOP; ++k) { if (kc[k] > 0 && kx[k] == vx && ky[k] == vy) hit = k; if (kc[k] == 0 && fr < 0) fr = k; }
+        if (hit >= 0) ++kc[hit];
+        else if (fr >= 0) { kx[fr] = vx; ky[fr] = vy; kc[fr] = 1; }
+        else for (int k = 0; k < NR_MVG_TOP; ++k) --kc[k];
+      }
+      int n = 0, px_[NR_MVG_NC], py_[NR_MVG_NC];
+      px_[n] = 0; py_[n] = 0; ++n;
+      int t0 = -1, t1 = -1;                               /* two strongest counters: their 8 neighbours too (a pan's agreed vectors spread by a pixel) */
+      for (int k = 0; k < NR_MVG_TOP; ++k) if (kc[k] > 0) { if (t0 < 0 || kc[k] > kc[t0]) { t1 = t0; t0 = k; } else if (t1 < 0 || kc[k] > kc[t1]) t1 = k; }
+      for (int k = 0; k < NR_MVG_TOP + 2; ++k) {
+        int cx, cy, rad;
+        if (k < NR_MVG_TOP) { if (kc[k] <= 0) continue; cx = kx[k]; cy = ky[k]; rad = (k == t0 || k == t1) ? 1 : 0; }
+        else if (k == NR_MVG_TOP + 1) {                   /* the best 1/4-res whole-image shift (mode 5), +-2 px around it */
+          if (a.i[I_NB] <= 0) continue;
+          GP const float* S5 = arena + a.i[I_NB]; int R = NR_MVG_DSR, nn = (2 * R + 1) * (2 * R + 1), bq = -1; float cm = 0.0f, bv = 1e30f;
+          for (int q = 0; q < nn; ++q) cm = S5[q * 3 + 2] > cm ? S5[q * 3 + 2] : cm;
+          for (int q = 0; q < nn; ++q) {
+            float cn = S5[q * 3 + 2]; if (cn < 0.5f * cm || cn <= 0.0f) continue;
+            float m1 = S5[q * 3] / cn, v = S5[q * 3 + 1] / cn - m1 * m1; if (v < bv) { bv = v; bq = q; }
+          }
+          if (bq < 0) continue;
+          cx = (bq % (2 * R + 1) - R) * 4; cy = (bq / (2 * R + 1) - R) * 4; rad = 2;
+        }
+        else if (k == NR_MVG_TOP) {                       /* the nearer frame's dominant motion x dt / dt' (fast pans: far frames' block search misses) */
+          if (a.i[I_M] <= 0 || arena[a.i[I_M] + 2] < 0.5f) continue;
+          cx = (int)floorf(arena[a.i[I_M]] * a.f[F_MPS] + 0.5f); cy = (int)floorf(arena[a.i[I_M] + 1] * a.f[F_MPS] + 0.5f); rad = 1;
+        } else continue;
+        for (int j = -rad; j <= rad; ++j) for (int i = -rad; i <= rad; ++i) {
+          int vx = cx + i, vy = cy + j, dup = 0;
+          for (int q = 0; q < n; ++q) if (px_[q] == vx && py_[q] == vy) dup = 1;
+          if (!dup && n < NR_MVG_NC) { px_[n] = vx; py_[n] = vy; ++n; }
+        }
+      }
+      S[0] = (float)n; for (int q = 0; q < n; ++q) { S[1 + q * 2] = (float)px_[q]; S[2 + q * 2] = (float)py_[q]; }
+      return;
+    }
+    {                                                     /* mode 4: the candidate with the least luma difference variance (flicker-proof); C = out (gx, gy, valid) */
+      int n = (int)S[0], best = 0; float bv = 1e30f, v0 = 1e30f, cmax = 0.0f, vr[NR_MVG_NC], cc[NR_MVG_NC];
+      for (int q = 0; q < n; ++q) {
+        float s1 = 0.0f, s2 = 0.0f, cn = 0.0f; GP const float* p2 = S + 1 + NR_MVG_NC * 2 + q * NR_MVG_CH * 3;
+        for (int k = 0; k < NR_MVG_CH; ++k) { s1 += p2[k * 3]; s2 += p2[k * 3 + 1]; cn += p2[k * 3 + 2]; }
+        cc[q] = cn; vr[q] = cn > 0.0f ? s2 / cn - (s1 / cn) * (s1 / cn) : 1e30f; cmax = cn > cmax ? cn : cmax;
+      }
+      for (int q = 0; q < n; ++q) {
+        if (cc[q] < 0.5f * cmax) continue;               /* most of the image must overlap */
+        if (q == 0) v0 = vr[q];
+        if (vr[q] < bv) { bv = vr[q]; best = q; }
+      }
+      int gx = (int)S[1 + best * 2], gy = (int)S[2 + best * 2];
+      int ok = (gx != 0 || gy != 0) && bv < a.f[F_MVGSH] * v0;   /* it must explain clearly more than standing still */
+      o = arena + a.i[I_C]; o[0] = (float)gx; o[1] = (float)gy; o[2] = ok ? 1.0f : 0.0f;
+      GP float* gp6 = S + NR_MVG_SCR;                      /* for modes 6, 7: mean difference along zero and the candidate, noise of a difference */
+      { float s1 = 0.0f, cn = 0.0f, t1 = 0.0f, tn = 0.0f; GP const float* p0 = S + 1 + NR_MVG_NC * 2; GP const float* pb = p0 + best * NR_MVG_CH * 3;
+        for (int k = 0; k < NR_MVG_CH; ++k) { s1 += p0[k * 3]; cn += p0[k * 3 + 2]; t1 += pb[k * 3]; tn += pb[k * 3 + 2]; }
+        gp6[0] = cn > 0.0f ? s1 / cn : 0.0f; gp6[1] = tn > 0.0f ? t1 / tn : 0.0f; gp6[2] = bv < v0 ? bv : v0; }
+      return;
+    }
+  }
   if (a.i[I_FIRST]) {
     GP const float* mvf = arena + a.i[I_MVF]; int vx = (int)mvf[(y * bw + x) * 2], vy = (int)mvf[(y * bw + x) * 2 + 1];
     int ok = (vx != 0 || vy != 0) && nr_fbErr(arena + a.i[I_MVB], bw, bh, x * 16 + 8 + vx, y * 16 + 8 + vy, vx, vy) <= (int)a.f[F_FBTOL];
@@ -396,6 +536,7 @@ NR_KERNEL(k_mvpred) NR_BEGIN NR_GUARD
       }
       if (cnt > bestN) { bestN = cnt; ox = (int)fx; oy = (int)fy; }
     }
+    if (bestN < minN && a.i[I_G] > 0 && arena[a.i[I_G] + 2] > 0.5f) { ox = (int)arena[a.i[I_G]]; oy = (int)arena[a.i[I_G] + 1]; }   /* nothing agrees nearby: the tile's dominant motion (a pan seen only in textured areas) */
   }
   o[0] = (float)ox; o[1] = (float)oy;
 NR_END
