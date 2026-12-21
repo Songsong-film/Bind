@@ -148,6 +148,20 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define NR_DBINFO 10
 #define NR_DCT_TRI(u, v) ((u) <= (v) ? (u) * 8 - ((u) * ((u) - 1)) / 2 + (v) - (u) : (v) * 8 - ((v) * ((v) - 1)) / 2 + (u) - (v))
 
+/* AI refinement (k_ai): a small CNN corrects the classic result. Weights: src/nr_ai_weights.h (host), uploaded to the arena.
+   Slots the other stages use for other things. Strip buffers are EW x I_STEP rows; the strip starts at tile row I_OY. */
+#define NR_AI_C 32        /* hidden channels (every conv layer computes NR_AI_C outputs; the last layer's extra ones have zero weights) */
+#define NR_AI_NF 10       /* input features */
+#define NR_AI_R 12        /* receptive radius: 10 convolutions + the 5x5 box of the features */
+#define I_AIW I_M         /* arena offset of this layer's weights: [cin][9][NR_AI_C] then bias[NR_AI_C] */
+#define I_AICIN I_RAD     /* input channels of this layer */
+#define I_AICOUT I_NCH    /* output planes written by this layer */
+#define I_AIRELU I_HASB
+#define I_AIIN I_L        /* strip input planes */
+#define I_AIOUT I_G       /* strip output planes (features in mode 1, the correction plane group in mode 3) */
+#define F_AIS0 F_T0       /* noise std of Y, c1, c2 (profile totals) (3) */
+#define F_AIAMT F_AMOUNT  /* strength of the correction 0..1 */
+
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_AI, K_COUNT };
 #endif

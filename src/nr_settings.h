@@ -16,6 +16,7 @@ namespace nr {
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
 //          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7)
 //          (채널 노이즈 보기, view 4 Y / 5 Cr / 6 Cb / 7 세 패널) nvSrc(0 입력/1 결과) nvGain(%) nvPos(%, 세 패널의 띠 위치) nvLabel(0/1)
+//          ai(0/1) AI 보정(작은 CNN, GPU 권장) aiAmt(%, 기본 70)
 //          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats) curveC(8 floats, 색차 곡선; 없으면 curve)
 // 거친 대역 σ 상한(공간 추정 프로파일 전용): 질감/큰 구조(커튼 주름 등)가 평탄 영역 측정에 섞이면 거친 대역 σ가 화이트 노이즈 이론값보다
 // 수십 배 커져 신호를 노이즈로 오인해 지운다. 가는 대역(b1)에서 외삽한 이론값의 배수로 상한을 둔다. 루마는 보수적으로, 색차는 저주파 노이즈가 흔하므로 느슨하게.
@@ -53,6 +54,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.searchR = (int)kv_d(kv, "tSearch", 0);
   P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
+  P.ai = kv_d(kv, "ai", 0) > 0.5 ? 1 : 0; P.aiAmt = std::min(1.f, std::max(0.f, (float)(kv_d(kv, "aiAmt", 70) / 100.0)));   // AI 보정 (기본 끔, 세기 70%)
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;
   float luma = (float)(kv_d(kv, "lumaNR", 0) / 100.0), chroma = (float)(kv_d(kv, "chromaNR", 0) / 100.0);

@@ -136,6 +136,9 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
   dD(ps, "detail", "Preserve Detail (%)", 50, 0, 100, nullptr);
   dD(ps, "sharpen", "Sharpen (%)", 0, 0, 200, nullptr);
   dD(ps, "blend", "Blend Original (%)", 0, 0, 100, nullptr);
+  // AI 보정: 작은 CNN 이 고전 결과를 한 번 더 다듬는다. 계산량이 커서 GPU 권장 (CPU 는 4K 프레임당 1분 이상)
+  dB(ps, "ai", "AI Refinement (GPU recommended)", 0, nullptr);
+  dD(ps, "aiAmt", "AI Strength (%)", 70, 0, 100, nullptr);
   // View 4..7: YCbCr 채널별 노이즈 보기 (Neat Video 프로파일 창의 Y / Cr / Cb Enhanced 패널에 해당). 항목은 끝에만 추가한다(저장된 프로젝트의 값 유지)
   dC(ps, "view", "View", 0, { "Result", "Original", "Removed Noise (x8)", "Temporal Mask", "Y Noise (Enhanced)", "Cr Noise (Enhanced)", "Cb Noise (Enhanced)", "Y | Cr | Cb Noise Panels" }, nullptr);
   { OfxPropertySetHandle g = defP(ps, kOfxParamTypeGroup, "nvGroup", "Channel Noise View", nullptr); gProp->propSetInt(g, "OfxParamPropGroupOpen", 0, 0); }   // 접힌 상태
@@ -172,7 +175,7 @@ static OfxStatus createInstance(OfxImageEffectHandle eff) {
   gEff->clipGetHandle(eff, kOfxImageEffectSimpleSourceClipName, &i->src, nullptr);
   gEff->clipGetHandle(eff, kOfxImageEffectOutputClipName, &i->dst, nullptr);
   auto add = [&](const std::string& n) { OfxParamHandle h = nullptr; gParam->paramGetHandle(i->ps, n.c_str(), &h, nullptr); i->p[n] = h; };
-  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "deblock", "tileMB", "hasProfile", "profTemporal" }) add(n);
+  for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "deblock", "tileMB", "hasProfile", "profTemporal", "ai", "aiAmt" }) add(n);
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) add("prof_" + std::to_string(c) + "_" + std::to_string(b));
   for (int k = 0; k < 8; ++k) add("curve_" + std::to_string(k));
   for (int k = 0; k < 8; ++k) add("curveC_" + std::to_string(k));
@@ -193,7 +196,7 @@ static nr::KV current_settings(Inst* i, double t) {
   num("detail", gD(i, "detail", t)); num("sharpen", gD(i, "sharpen", t)); num("blend", gD(i, "blend", t)); num("view", gI(i, "view", t));
   num("nvSrc", gI(i, "nvSrc", t)); num("nvGain", gD(i, "nvGain", t)); num("nvPos", gD(i, "nvPos", t));
   num("quality", gI(i, "quality", t)); num("motion", gI(i, "motion", t)); num("coarse", gD(i, "coarse", t)); num("flicker", gD(i, "flicker", t));
-  num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("deblock", gI(i, "deblock", t)); num("genericNoise", gD(i, "genericNoise", t));
+  num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("deblock", gI(i, "deblock", t)); num("genericNoise", gD(i, "genericNoise", t)); num("ai", gI(i, "ai", t)); num("aiAmt", gD(i, "aiAmt", t));
   bool has = gI(i, "hasProfile", t) != 0 && gD(i, "prof_0_0", t) > 0.0; kv["hasProfile"] = has ? "1" : "0"; kv["profTemporal"] = (has && gI(i, "profTemporal", t)) ? "1" : "0";
   if (has) { float s[15], c[8]; for (int q = 0; q < 15; ++q) s[q] = (float)gD(i, "prof_" + std::to_string(q / nr::kBands) + "_" + std::to_string(q % nr::kBands), t); for (int q = 0; q < 8; ++q) c[q] = (float)gD(i, "curve_" + std::to_string(q), t);
     kv["sigma"] = nr::floats_to_str(s, 15); kv["curve"] = nr::floats_to_str(c, 8);
