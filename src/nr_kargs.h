@@ -115,6 +115,16 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_TFARREF (I_DST + 2) /* k_temporal: 2 ints (44, 45): slots of the reference near frames before / after the centre, -1 = none */
 #define F_TFARR F_DCONS /* k_temporal: a far frame is used where its 1/4-res 3x3 distance along the extrapolated offset is below this x that of its reference near frame */
 #define F_TFARS F_DAMT /* k_temporal: > 0 = far frames only on static pixels: moving fraction of the reference frame pair (info +7) at most this, reference offset zero, no agreed block motion within 2 blocks */
+#define F_MVGZ F_LF    /* k_mvpred (I_FIRST = 7): clearly-preferring blocks must outnumber zero-preferring ones this many times */
+#define F_MVGSH F_DTHR /* k_mvpred (I_FIRST = 4): a dominant motion is valid when its luma difference variance is below this x that of zero */
+#define NR_MVG_NC 64    /* k_mvpred dominant tile motion: most candidates */
+#define NR_MVG_DSR 16   /* 1/4-res whole-image search radius (mode 5) */
+#define NR_MVG_T 3.0f   /* block preference test (mode 6): margin in noise spreads */
+#define NR_MVG_CH 64    /* row chunks (threads per candidate) */
+#define NR_MVG_ST 4     /* sample step (px) */
+#define NR_MVG_TOP 8    /* Misra-Gries counters */
+#define NR_MVG_SCR (1 + NR_MVG_NC * 2 + NR_MVG_NC * NR_MVG_CH * 3)   /* scratch floats (modes 2-4), then 4 more for modes 6-7 */
+#define NR_MVG_SCR5 ((2 * NR_MVG_DSR + 1) * (2 * NR_MVG_DSR + 1) * 3)   /* scratch floats (mode 5) */
 #define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
 #define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */
