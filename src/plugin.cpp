@@ -160,6 +160,8 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
   dB(ps, "profTemporal", "profTemporal", 0, nullptr, true);   // 프로파일이 프레임 간 차이로 측정되었는지
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) dD(ps, "prof_" + std::to_string(c) + "_" + std::to_string(b), "profile", 0.0, 0.0, 1.0, nullptr, true);
   for (int k = 0; k < 8; ++k) dD(ps, "curve_" + std::to_string(k), "curve", 1.0, 0.0, 10.0, nullptr, true);
+  // 색차 노이즈 밝기 곡선 (0 = 없음: 예전 프로파일은 루마 곡선을 그대로 쓴다)
+  for (int k = 0; k < 8; ++k) dD(ps, "curveC_" + std::to_string(k), "curveC", 0.0, 0.0, 10.0, nullptr, true);
   return kOfxStatOK;
 }
 
@@ -173,6 +175,7 @@ static OfxStatus createInstance(OfxImageEffectHandle eff) {
   for (const char* n : { "lumaNR", "chromaNR", "temporal", "detail", "sharpen", "blend", "view", "nvSrc", "nvGain", "nvPos", "quality", "gammaMode", "noiseLevel", "genericNoise", "motion", "coarse", "flicker", "repeat", "dust", "deblock", "tileMB", "hasProfile", "profTemporal" }) add(n);
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) add("prof_" + std::to_string(c) + "_" + std::to_string(b));
   for (int k = 0; k < 8; ++k) add("curve_" + std::to_string(k));
+  for (int k = 0; k < 8; ++k) add("curveC_" + std::to_string(k));
   OfxPropertySetHandle p; gEff->getPropertySet(eff, &p); gProp->propSetPointer(p, kOfxPropInstanceData, 0, i);
   return kOfxStatOK;
 }
@@ -193,7 +196,9 @@ static nr::KV current_settings(Inst* i, double t) {
   num("repeat", gD(i, "repeat", t)); num("noiseLevel", gD(i, "noiseLevel", t)); num("dust", gI(i, "dust", t)); num("deblock", gI(i, "deblock", t)); num("genericNoise", gD(i, "genericNoise", t));
   bool has = gI(i, "hasProfile", t) != 0 && gD(i, "prof_0_0", t) > 0.0; kv["hasProfile"] = has ? "1" : "0"; kv["profTemporal"] = (has && gI(i, "profTemporal", t)) ? "1" : "0";
   if (has) { float s[15], c[8]; for (int q = 0; q < 15; ++q) s[q] = (float)gD(i, "prof_" + std::to_string(q / nr::kBands) + "_" + std::to_string(q % nr::kBands), t); for (int q = 0; q < 8; ++q) c[q] = (float)gD(i, "curve_" + std::to_string(q), t);
-    kv["sigma"] = nr::floats_to_str(s, 15); kv["curve"] = nr::floats_to_str(c, 8); }
+    kv["sigma"] = nr::floats_to_str(s, 15); kv["curve"] = nr::floats_to_str(c, 8);
+    float cc[8]; bool any = false; for (int q = 0; q < 8; ++q) { cc[q] = (float)gD(i, "curveC_" + std::to_string(q), t); any = any || cc[q] > 0.f; }
+    if (any) kv["curveC"] = nr::floats_to_str(cc, 8); }
   return kv;
 }
 
@@ -286,9 +291,10 @@ static OfxStatus getFramesNeeded(Inst* i, OfxPropertySetHandle in, OfxPropertySe
 }
 
 // ------------------------------------------------------------------ 버튼 동작
-static void store_profile(Inst* i, const float sg[3][nr::kBands], const float cv[8], bool temporal) {
+static void store_profile(Inst* i, const float sg[3][nr::kBands], const float cv[8], const float cvC[8], bool temporal) {
   for (int c = 0; c < 3; ++c) for (int b = 0; b < nr::kBands; ++b) setD(i, "prof_" + std::to_string(c) + "_" + std::to_string(b), sg[c][b]);
   for (int k = 0; k < 8; ++k) setD(i, "curve_" + std::to_string(k), cv[k]);
+  for (int k = 0; k < 8; ++k) setD(i, "curveC_" + std::to_string(k), cvC ? cvC[k] : 0.0);
   setI(i, "profTemporal", temporal ? 1 : 0); setI(i, "hasProfile", 1);
 }
 static OfxStatus quickProfile(Inst* i, double t) {
@@ -302,7 +308,7 @@ static OfxStatus quickProfile(Inst* i, double t) {
   for (auto& n : nbImgs) gEff->clipReleaseImage(n.h);
   gEff->clipReleaseImage(m.h);
   if (!ok) { notify(i, "Auto Profile failed: " + err, true); return kOfxStatFailed; }
-  store_profile(i, sg, cv, info.temporal);
+  store_profile(i, sg, cv, info.curveC, info.temporal);
   { nr::AutoTune at = nr::auto_tune(sg, !nbs.empty()); setD(i, "lumaNR", at.lumaNR); setD(i, "chromaNR", at.chromaNR); setD(i, "detail", at.detail); setI(i, "temporal", at.temporal);
     nr_log("auto settings: luma " + std::to_string((int)at.lumaNR) + "% chroma " + std::to_string((int)at.chromaNR) + "% temporal " + std::to_string(at.temporal) + " detail " + std::to_string((int)at.detail) + "%"); }
   nr_log(std::string("quick profile: ") + (info.temporal ? "temporal" : "spatial (single frame)") + ", blocks=" + std::to_string(info.blocks));
@@ -355,8 +361,8 @@ static OfxStatus importProfile(Inst* i, bool quiet) {
     { "blend", "blend", false }, { "quality", "quality", true }, { "motion", "motion", true }, { "coarse", "coarse", false }, { "flicker", "flicker", false }, { "repeat", "repeat", false },
     { "dust", "dust", true }, { "noiseLevel", "noiseLevel", false }, { "genericNoise", "genericNoise", false }, { "gamma", "gammaMode", true } };
   for (const M& m : map) { if (!kv.count(m.key)) continue; double v = nr::kv_d(kv, m.key, 0); if (m.isInt) setI(i, m.param, (int)std::lround(v)); else setD(i, m.param, v); }
-  std::vector<float> sg = nr::kv_floats(kv, "sigma"), cv = nr::kv_floats(kv, "curve");
-  if (nr::kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15 && cv.size() == 8) { float s[3][nr::kBands]; for (int q = 0; q < 15; ++q) s[q / nr::kBands][q % nr::kBands] = sg[q]; store_profile(i, s, cv.data(), nr::kv_d(kv, "profTemporal", 0) > 0.5); }
+  std::vector<float> sg = nr::kv_floats(kv, "sigma"), cv = nr::kv_floats(kv, "curve"), cvC = nr::kv_floats(kv, "curveC");
+  if (nr::kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15 && cv.size() == 8) { float s[3][nr::kBands]; for (int q = 0; q < 15; ++q) s[q / nr::kBands][q % nr::kBands] = sg[q]; store_profile(i, s, cv.data(), cvC.size() == 8 ? cvC.data() : nullptr, nr::kv_d(kv, "profTemporal", 0) > 0.5); }
   else setI(i, "hasProfile", 0);
   nr_log(std::string("profile imported: hasProfile=") + (nr::kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15 && cv.size() == 8 ? "1" : "0") + " luma=" + std::to_string((int)nr::kv_d(kv, "lumaNR", 0)) + "% chroma=" + std::to_string((int)nr::kv_d(kv, "chromaNR", 0)) + "% temporal=" + std::to_string((int)nr::kv_d(kv, "temporal", 0)));
   return kOfxStatOK;

@@ -90,15 +90,15 @@ int main(int argc, char** argv) {
       std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return std::abs(a - ci) < std::abs(b - ci); });
       for (size_t k = 0; k < ord.size() && k < 4; ++k) nbs.push_back(ImgRef{ imgs[ord[k]].data(), W * 16, 0, 0, W, H }); }
     if (!analyze_cpu(c, (int)kv_d(kv, "gamma", 0), sg, cv, err, hasRoi ? roi : nullptr, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &pinfo)) { std::fprintf(stderr, "analyze: %s\n", err.c_str()); return 4; }
-    kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); if (pinfo.temporal) kv["profTemporal"] = "1";
+    kv["hasProfile"] = "1"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); kv["curveC"] = floats_to_str(pinfo.curveC, 8); if (pinfo.temporal) kv["profTemporal"] = "1";
     if (autoTuneOn) {   // 플러그인의 Quick Auto Profile 과 같은 자동 설정 (명령줄에 직접 준 key=value 가 우선)
       AutoTune at = auto_tune(sg, !nbs.empty()); KV def; def["lumaNR"] = std::to_string(at.lumaNR); def["chromaNR"] = std::to_string(at.chromaNR); def["detail"] = std::to_string(at.detail);
       for (auto& e : def) if (!kv.count(e.first)) kv[e.first] = e.second;
       std::printf("AUTOTUNE lumaNR=%.0f chromaNR=%.0f detail=%.0f temporal=%d\n", at.lumaNR, at.chromaNR, at.detail, at.temporal); }
     std::printf("SIGMA15 %s\n", floats_to_str(&sg[0][0], 15).c_str());   // Y[5] Cb[5] Cr[5] (비율). nr_bench 의 NR_BENCH_SIGMA 에 그대로 쓸 수 있다
-    std::printf("PROFILE blocks=%zu sigmaY_bands%%=%.3f,%.3f,%.3f,%.3f,%.3f curve=%s%s\n", used.size() / 2, sg[0][0] * 100, sg[0][1] * 100, sg[0][2] * 100, sg[0][3] * 100, sg[0][4] * 100, floats_to_str(cv, 8).c_str(), pinfo.temporal ? " temporal=1" : "");
+    std::printf("PROFILE blocks=%zu sigmaY_bands%%=%.3f,%.3f,%.3f,%.3f,%.3f curve=%s curveC=%s%s\n", used.size() / 2, sg[0][0] * 100, sg[0][1] * 100, sg[0][2] * 100, sg[0][3] * 100, sg[0][4] * 100, floats_to_str(cv, 8).c_str(), floats_to_str(pinfo.curveC, 8).c_str(), pinfo.temporal ? " temporal=1" : "");
   } else if (profile != "none") { KV p = read_kv(profile); for (auto& e : p) kv[e.first] = e.second; }
-  if (!saveProfile.empty()) { KV p; for (const char* k : { "hasProfile", "sigma", "curve" }) if (kv.count(k)) p[k] = kv[k]; write_kv(saveProfile, p); }
+  if (!saveProfile.empty()) { KV p; for (const char* k : { "hasProfile", "sigma", "curve", "curveC" }) if (kv.count(k)) p[k] = kv[k]; write_kv(saveProfile, p); }
   RenderJob J; params_from_settings(kv, J.P); J.nFrames = (int)framePaths.size(); J.centerIdx = ci; J.tileBytes = (size_t)(kv.count("tileMB") ? std::max(64.0, kv_d(kv, "tileMB", 1536)) : 1536.0) << 20;   // tileMB: 플러그인의 Tile Memory 와 같은 값
   TilePlanInfo plan; J.planOut = &plan;
   for (int i = 0; i < J.nFrames; ++i) J.frames[i] = ImgRef{ imgs[i].data(), W * 16, 0, 0, W, H };

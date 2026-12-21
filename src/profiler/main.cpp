@@ -41,7 +41,7 @@ struct App {
   Tex texFrame, texHeat, texPrev, texPan[3]; int dsFactor = 1;
   bool showPanels = true; int panelSrc = 0; float panelGain = 100.f;   // Y / Cr / Cb 노이즈 패널 (Neat Video 프로파일 창의 Enhanced 패널처럼): 대상 0 입력 / 1 디노이즈, 대비(%)
   std::vector<float> nmap; int ncw = 0, nch = 0; float nvmax = 0, frameSigma = 0;
-  float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }; bool hasProfile = false, profTemporal = false; std::vector<int> used; std::string msg;
+  float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }, curveC[8] = {}; bool hasProfile = false, profTemporal = false; std::vector<int> used; std::string msg;
   float zoom = 1.f, panX = 0, panY = 0; bool fitted = false; int tool = 0, viewMode = 2; bool showMap = true, showSamples = true; float mapAlpha = 0.55f, split = 0.5f;
   int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; int prev[4] = { 0, 0, 0, 0 };
   // 미리보기 작업자
@@ -56,7 +56,7 @@ static KV to_kv(const App& a, bool withResult) {
   set("noiseLevel", a.ui.noiseLevel); set("lumaNR", a.ui.lumaNR); set("chromaNR", a.ui.chromaNR); set("detail", a.ui.detail); set("sharpen", a.ui.sharpen); set("blend", a.ui.blend);
   set("coarse", a.ui.coarse); set("genericNoise", a.ui.genericNoise); set("flicker", a.ui.flicker); set("repeat", a.ui.repeat);
   kv["hasProfile"] = a.hasProfile ? "1" : "0"; kv["profTemporal"] = (a.hasProfile && a.profTemporal) ? "1" : "0";
-  if (a.hasProfile) { kv["sigma"] = floats_to_str(&a.sigma[0][0], 15); kv["curve"] = floats_to_str(a.curve, 8); }
+  if (a.hasProfile) { kv["sigma"] = floats_to_str(&a.sigma[0][0], 15); kv["curve"] = floats_to_str(a.curve, 8); if (a.curveC[0] > 0.f) kv["curveC"] = floats_to_str(a.curveC, 8); }
   if (withResult) kv["applied"] = "1";
   return kv;
 }
@@ -64,8 +64,8 @@ static void from_kv(App& a, const KV& kv) {
   a.ui.gamma = (int)kv_d(kv, "gamma", 0); a.ui.quality = (int)kv_d(kv, "quality", 1); a.ui.motion = (int)kv_d(kv, "motion", 2); a.ui.temporal = (int)kv_d(kv, "temporal", 2); a.ui.dust = (int)kv_d(kv, "dust", 0);
   a.ui.lumaNR = (float)kv_d(kv, "lumaNR", 0); a.ui.chromaNR = (float)kv_d(kv, "chromaNR", 0); a.ui.detail = (float)kv_d(kv, "detail", 50); a.ui.noiseLevel = (float)kv_d(kv, "noiseLevel", 0); a.ui.sharpen = (float)kv_d(kv, "sharpen", 0);
   a.ui.blend = (float)kv_d(kv, "blend", 0); a.ui.coarse = (float)kv_d(kv, "coarse", 60); a.ui.genericNoise = (float)kv_d(kv, "genericNoise", 2); a.ui.flicker = (float)kv_d(kv, "flicker", 0); a.ui.repeat = (float)kv_d(kv, "repeat", 0);
-  std::vector<float> sg = kv_floats(kv, "sigma"), cv = kv_floats(kv, "curve");
-  if (kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15) { a.hasProfile = true; a.profTemporal = kv_d(kv, "profTemporal", 0) > 0.5; for (int i = 0; i < 15; ++i) (&a.sigma[0][0])[i] = sg[i]; if (cv.size() == 8) for (int i = 0; i < 8; ++i) a.curve[i] = cv[i]; }
+  std::vector<float> sg = kv_floats(kv, "sigma"), cv = kv_floats(kv, "curve"), cvC = kv_floats(kv, "curveC");
+  if (kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15) { a.hasProfile = true; a.profTemporal = kv_d(kv, "profTemporal", 0) > 0.5; for (int i = 0; i < 15; ++i) (&a.sigma[0][0])[i] = sg[i]; if (cv.size() == 8) for (int i = 0; i < 8; ++i) a.curve[i] = cv[i]; if (cvC.size() == 8) for (int i = 0; i < 8; ++i) a.curveC[i] = cvC[i]; }
 }
 
 static void request_preview(App& a) {
@@ -114,7 +114,7 @@ static void run_profile(App& a, bool useRoi) {
   ProfileInfo info;
   bool ok = analyze_cpu(img, a.ui.gamma, sg, cv, err, roi, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info);
   if (!ok) { a.msg = "Auto Profile failed: " + err; return; }
-  std::memcpy(a.sigma, sg, sizeof(sg)); std::memcpy(a.curve, cv, sizeof(cv)); a.hasProfile = true; a.profTemporal = info.temporal; a.used = used;
+  std::memcpy(a.sigma, sg, sizeof(sg)); std::memcpy(a.curve, cv, sizeof(cv)); std::memcpy(a.curveC, info.curveC, sizeof(a.curveC)); a.hasProfile = true; a.profTemporal = info.temporal; a.used = used;
   { AutoTune at = auto_tune(sg, !nbs.empty()); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT); }   // 분석값에 맞춰 설정 자동 조정
   a.msg = std::string(info.temporal ? "Profile measured from frame differences (texture-safe), " : "Single-frame profile (no neighbouring frames), ") + std::to_string(used.size() / 2) + " blocks.";
   request_preview(a);
@@ -259,7 +259,9 @@ int main(int argc, char** argv) {
           ImGui::PlotHistogram((std::string("##ycc") + nm2[k]).c_str(), yc[k], kBands, 0, ov, 0.f, mx * 1.1f, ImVec2(-1, 34 * std::max(1.f, sx))); ImGui::PopStyleColor(); }
       }
       float cvv[8]; for (int i = 0; i < 8; ++i) cvv[i] = P.curve[i] > 0 ? P.curve[i] : 1.f;
-      ImGui::Text("Noise vs brightness (dark -> bright)"); ImGui::PlotLines("##curve", cvv, 8, 0, nullptr, 0.f, 2.5f, ImVec2(-1, 56 * std::max(1.f, sx)));
+      ImGui::Text("Noise vs brightness (dark -> bright)"); ImGui::PlotLines("##curve", cvv, 8, 0, "Luma", 0.f, 2.5f, ImVec2(-1, 56 * std::max(1.f, sx)));
+      float cvc[8]; for (int i = 0; i < 8; ++i) cvc[i] = P.curveC[i] > 0 ? P.curveC[i] : cvv[i];   // 색차 곡선 (없는 예전 프로파일은 루마 곡선과 같음)
+      ImGui::PlotLines("##curveC", cvc, 8, 0, "Chroma", 0.f, 2.5f, ImVec2(-1, 56 * std::max(1.f, sx)));
     }
     if (ImGui::CollapsingHeader("2. Noise Reduction", ImGuiTreeNodeFlags_DefaultOpen)) {
       changed |= ImGui::SliderFloat("Luma NR (%)", &a.ui.lumaNR, 0, 100, "%.0f"); changed |= ImGui::SliderFloat("Chroma NR (%)", &a.ui.chromaNR, 0, 100, "%.0f");

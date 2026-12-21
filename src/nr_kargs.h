@@ -87,8 +87,7 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_TSKIP 37   /* temporal: distance above which the motion search runs */
 #define F_TSD 38     /* temporal: std of the pure-noise patch distance */
 #define F_MEZERO 39  /* motion estimation: extra cost of any non-zero vector (keeps noise from inventing motion in static areas) */
-#define F_ND0 40     /* NLM: expected patch distance per search ring 1..8 (40..47) */
-#define F_GD0 48     /* NLM guide: expected squared guide difference per ring 1..8 (48..55), normalised like F_ND0 */
+#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 48..55 free */
 #define F_GH 56      /* NLM guide: weight sharpness */
 #define F_W2GATE 57  /* 2nd pass: structure-gate protection 0..1 */
 #define F_W2K 58     /* 2nd pass: noise-power multiplier in the oracle Wiener gain */
@@ -106,6 +105,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DCTB 70    /* DCT Wiener: partial noise return beta: input = pilot + beta * (temporal result - pilot) */
 #define F_DCTLOW 71  /* DCT Wiener: coefficients with u + v < this are taken from the pilot (coarse bands stay with the wavelets) */
 #define F_DCTS 72    /* DCT Wiener: noise std of each 8x8 DCT coefficient, 3 channels x 36 (symmetric (u,v), u <= v), 72..179 */
+#define F_ND0 F_DCTS  /* k_nlm: expected patch distance per search ring 1..8 (8 floats; the DCT tables are k_dctw's only) */
+#define F_GD0 (F_DCTS + 8) /* k_nlm guide: expected squared guide difference per ring 1..8, normalised like F_ND0 */
 #define F_DCTR 180   /* DCT Wiener: expected residual noise power of the pilot (fraction of s_k^2), subtracted from P_k^2 before the gain */
 #define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
 #define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */

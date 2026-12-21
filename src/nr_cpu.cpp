@@ -141,25 +141,28 @@ void fit_curve(const std::vector<float>& L, const std::vector<float>& tot, float
   for (int i = 0; i < 8; ++i) curveOut[i] = std::min(3.f, std::max(0.15f, v[i] / ref));
 }
 // 블록 목록에서 견고한 대역 sigma: 셀을 밝기 곡선으로 정규화해 모은 뒤 하위 백분위 / 합성 보정(2회: 보정된 스펙트럼으로 다시 보정)
-void robust_sigmas(const std::vector<std::vector<float>> (&cells)[3][kBands], const std::vector<float>& meanL, const float cv[8], float out[3][kBands]) {
+void robust_sigmas(const std::vector<std::vector<float>> (&cells)[3][kBands], const std::vector<float>& meanL, const float cv[8], const float cvC[8], float out[3][kBands]) {
   float raw[3][kBands], fac[3][kBands];
   for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) { std::vector<float> all;
-    for (size_t i = 0; i < meanL.size(); ++i) { float sc = 1.f / std::max(0.1f, curve_at(cv, meanL[i])); for (float v : cells[c][b][i]) all.push_back(v * sc); }
+    for (size_t i = 0; i < meanL.size(); ++i) { float sc = 1.f / std::max(0.1f, curve_at(c == 0 ? cv : cvC, meanL[i])); for (float v : cells[c][b][i]) all.push_back(v * sc); }
     raw[c][b] = out[c][b] = pct_of(all, kPct); }
   for (int it = 0; it < 2; ++it) { pct_bias(out, fac); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) out[c][b] = raw[c][b] / fac[c][b]; }
 }
 // 블록마다 셀 중앙값(밝기 곡선으로 정규화) -> 블록들의 중앙값 / 합성 보정. 이웃 프레임 차이(시간 추정) 전용: 장면 질감은 상쇄되므로 하위 백분위가 필요 없다.
 // 셀을 모두 모아 하위 백분위를 쓰면 노이즈가 유난히 작은 영역(밝은 화면, 눌린 검정, 클리핑)과 블록 안 밝기 차이가 추정을 끌어내린다(F-log2 ISO 6400 에서 약 25% 낮음).
 // 블록 안 중앙값은 블록 일부의 가장자리 정렬 잔차를, 블록 간 중앙값은 소수의 이상 블록(움직임, 저노이즈 영역)을 견딘다.
-void robust_sigmas_blk(const std::vector<std::vector<float>> (&cells)[3][kBands], const std::vector<float>& meanL, const float cv[8], float out[3][kBands]) {
+void robust_sigmas_blk(const std::vector<std::vector<float>> (&cells)[3][kBands], const std::vector<float>& meanL, const float cv[8], const float cvC[8], float out[3][kBands]) {
   float raw[3][kBands], fac[3][kBands];
   for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) { std::vector<float> v;
-    for (size_t i = 0; i < meanL.size(); ++i) if (!cells[c][b][i].empty()) v.push_back(pct_of(cells[c][b][i], 0.5f) / std::max(0.1f, curve_at(cv, meanL[i])));
+    for (size_t i = 0; i < meanL.size(); ++i) if (!cells[c][b][i].empty()) v.push_back(pct_of(cells[c][b][i], 0.5f) / std::max(0.1f, curve_at(c == 0 ? cv : cvC, meanL[i])));
     raw[c][b] = out[c][b] = pct_of(v, 0.5f); }
   for (int it = 0; it < 2; ++it) { pct_bias(out, fac, true); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) out[c][b] = raw[c][b] / fac[c][b]; }
 }
 // 블록의 셀 하위 백분위로 만든 루마 총 sigma (곡선 맞춤용, 질감 영향 적음)
 float robust_total(const std::vector<float> (&cl)[3][kBands]) { float t = 0; for (int b = 0; b < kBands; ++b) { float v = pct_of(cl[0][b], kPct); t += v * v; } return std::sqrt(t); }
+// 같은 방식의 색차(Cb + Cr) 총 sigma: 색차 노이즈는 루마와 다른 밝기 곡선을 따른다. 로그 촬영은 밝을수록 루마 코드값 노이즈가 크게 줄지만
+// 색차는 덜 준다(F-log2 ISO 6400: 색차/루마 비가 어두운 곳 0.13, 밝은 곳 0.69). 루마 곡선을 색차에 쓰면 밝은 곳 색 노이즈를 몇 배 과소 추정한다
+float robust_total_c(const std::vector<float> (&cl)[3][kBands]) { float t = 0; for (int c = 1; c < 3; ++c) for (int b = 0; b < kBands; ++b) { float v = pct_of(cl[c][b], kPct); t += v * v; } return std::sqrt(t); }
 }  // namespace
 
 bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut[8], std::string& err, const int* roi, std::vector<int>* usedBlocks,
@@ -174,13 +177,13 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   auto blockY = [&](int by) { return ry1 + (ny > 1 ? (int)((long long)by * (H - B) / (ny - 1)) : 0); };
 
   // ---- 1) 공간 추정: 평탄 블록에서 대역별 노이즈 (단일 프레임. 질감/구조가 섞이면 과대 추정될 수 있다)
-  struct Cand { float score, tot, meanL, rtot; int gx, gy; float sg[3][kBands]; std::vector<float> cl[3][kBands]; };
+  struct Cand { float score, tot, meanL, rtot, rtotC; int gx, gy; float sg[3][kBands]; std::vector<float> cl[3][kBands]; };
   std::vector<Cand> cands(nx * ny);
   parallel_for(nx * ny, [&](int id) {
     std::vector<float> cur[3]; Cand& cd = cands[id]; cd.gx = blockX(id % nx); cd.gy = blockY(id / nx);
     load_block(s, mode, cd.gx, cd.gy, cur); std::vector<float> pl = cur[0];
     { double sm = 0; for (float v : pl) sm += v; cd.meanL = std::min(1.f, std::max(0.f, (float)(sm / (B * B) * 0.57735027))); }   // Y/sqrt(3) = 평균 RGB
-    { std::vector<float> cp[3] = { cur[0], cur[1], cur[2] }; block_cells(cp, cd.cl); cd.rtot = robust_total(cd.cl); }
+    { std::vector<float> cp[3] = { cur[0], cur[1], cur[2] }; block_cells(cp, cd.cl); cd.rtot = robust_total(cd.cl); cd.rtotC = robust_total_c(cd.cl); }
     block_band_sigmas(cur, cd.sg);
     float tot = 0; for (int b = 0; b < kBands; ++b) tot += cd.sg[0][b] * cd.sg[0][b]; cd.tot = std::sqrt(tot);
     // 평탄도: 16x16 서브블록 평균의 평면 보정 잔차 분산 vs 화이트 노이즈 기대값
@@ -198,12 +201,14 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   if (usedBlocks) { usedBlocks->clear(); for (int i : flat) { usedBlocks->push_back(cands[i].gx); usedBlocks->push_back(cands[i].gy); } }
   auto med = [](std::vector<float> v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
   auto q25 = [](std::vector<float> v) { size_t k = v.size() / 4; std::nth_element(v.begin(), v.begin() + k, v.end()); return v[k]; };
-  { std::vector<float> L, T; if (haveFlat) for (int i : flat) { L.push_back(cands[i].meanL); T.push_back(cands[i].rtot); } fit_curve(L, T, curveOut); }
+  float cvC[8];
+  { std::vector<float> L, T, TC; if (haveFlat) for (int i : flat) { L.push_back(cands[i].meanL); T.push_back(cands[i].rtot); TC.push_back(cands[i].rtotC); } fit_curve(L, T, curveOut); fit_curve(L, TC, cvC); }
+  if (info) for (int i = 0; i < 8; ++i) info->curveC[i] = cvC[i];
   // 모든 블록의 셀을 모아 하위 백분위(평탄한 셀) -> 질감·주름이 섞인 블록에서도 노이즈만 잰다
   { std::vector<std::vector<float>> cl[3][kBands]; std::vector<float> mL;
     for (int i = 0; i < nx * ny; ++i) { if (cands[i].tot <= 1e-6f) continue; mL.push_back(cands[i].meanL); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) cl[c][b].push_back(cands[i].cl[c][b]); }
     if (mL.empty()) { for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) { std::vector<float> v; for (int i : flat) v.push_back(cands[i].sg[c][b]); out[c][b] = med(v); } }
-    else robust_sigmas(cl, mL, curveOut, out); }
+    else robust_sigmas(cl, mL, curveOut, cvC, out); }
   (void)q25;
   float spatialTot = 0; for (int b = 0; b < kBands; ++b) spatialTot += out[0][b] * out[0][b]; spatialTot = std::sqrt(spatialTot);
   if (info) { info->blocks = (int)flat.size(); info->spatialTotal = spatialTot; }
@@ -213,7 +218,7 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   //  블록마다 이웃 프레임에서 정수 오프셋 정렬(1/4 해상도 SAD -> 풀해상도 SSD), 차이/sqrt(2) 의 대역별 sigma.
   //  정렬이 잘 안 된(움직임/서브픽셀) 블록은 같은 밝기대 안에서 잔차가 큰 쪽이므로 버린다.
   const int useNb = std::min(nNb, 4), Rc = 8, Rf = 2;   // 거친 탐색 ±32 px
-  struct TEnt { float tot, meanL, rtot; int blk; float sg[3][kBands]; std::vector<float> cl[3][kBands]; };
+  struct TEnt { float tot, meanL, rtot, rtotC; int blk; float sg[3][kBands]; std::vector<float> cl[3][kBands]; };
   std::vector<TEnt> ents(nx * ny * useNb); std::vector<char> valid(ents.size(), 0);
   parallel_for(nx * ny * useNb, [&](int id) {
     const int blk = id % (nx * ny), ni = id / (nx * ny); const ImgRef& nb = nbs[ni]; const Cand& cd = cands[blk];
@@ -234,7 +239,7 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
     double sumD[3] = { 0, 0, 0 }; for (int c = 0; c < 3; ++c) { for (int i = 0; i < kB * kB; ++i) { b3[c][i] -= a3[c][i]; sumD[c] += b3[c][i]; } }
     for (int c = 0; c < 3; ++c) { float m = (float)(sumD[c] / (kB * kB)); for (int i = 0; i < kB * kB; ++i) b3[c][i] = (b3[c][i] - m) * 0.70710678f; }   // 밝기 차(플리커) 제거, 두 노이즈의 차 -> /sqrt(2)
     TEnt& e = ents[id]; e.blk = blk; e.meanL = cd.meanL;
-    { std::vector<float> cp[3] = { b3[0], b3[1], b3[2] }; block_cells(cp, e.cl); e.rtot = robust_total(e.cl); }
+    { std::vector<float> cp[3] = { b3[0], b3[1], b3[2] }; block_cells(cp, e.cl); e.rtot = robust_total(e.cl); e.rtotC = robust_total_c(e.cl); }
     block_band_sigmas(b3, e.sg);
     float t = 0; for (int b = 0; b < kBands; ++b) t += e.sg[0][b] * e.sg[0][b]; e.tot = std::sqrt(t);
     valid[id] = e.tot > 1e-6f;
@@ -244,10 +249,10 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   if (good.size() < 4) return true;
   // 정렬 잔차(서브픽셀 이동, 따로 움직이는 물체)는 가장자리·질감 셀에만 남는다 -> 셀 하위 백분위가 노이즈만 잰다
   std::vector<TEnt>& sel = good;
-  float tcv[8]; { std::vector<float> L, T; for (auto& e : sel) { L.push_back(e.meanL); T.push_back(e.rtot); } fit_curve(L, T, tcv); }
+  float tcv[8], tcvC[8]; { std::vector<float> L, T, TC; for (auto& e : sel) { L.push_back(e.meanL); T.push_back(e.rtot); TC.push_back(e.rtotC); } fit_curve(L, T, tcv); fit_curve(L, TC, tcvC); }
   float tsg[3][kBands]; { std::vector<std::vector<float>> cl[3][kBands]; std::vector<float> mL;
     for (auto& e : sel) { mL.push_back(e.meanL); for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) cl[c][b].push_back(e.cl[c][b]); }
-    robust_sigmas_blk(cl, mL, tcv, tsg); }
+    robust_sigmas_blk(cl, mL, tcv, tcvC, tsg); }
   // 결과: 시간 추정을 그대로 쓴다. 예전에는 공간 추정 x1.25 를 상한으로 뒀는데, 공간 추정(모든 셀의 하위 백분위)은 노이즈가 밝기·색에 따라
   // 크게 달라지는 영상(로그 촬영)에서 화면 대부분의 노이즈를 절반 가까이로 과소 추정해 상한이 오히려 시간 추정을 깎았다(F-log2 ISO 6400: 0.32% vs 실제 0.73%).
   // 실촬영 영상의 시간 추정은 일정하게 작게 나온다: 셀/블록 중앙값 추정은 백색 가우시안 노이즈 기준으로 보정했는데 실제 노이즈는 셀마다 세기가 달라
@@ -257,6 +262,7 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   // 사용자의 노이즈 레벨 슬라이더는 이 값 위에서 그대로 동작한다.
   for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) out[c][b] = tsg[c][b] * (c == 0 ? kTemporalSigmaBiasY : kTemporalSigmaBiasC);
   for (int i = 0; i < 8; ++i) curveOut[i] = tcv[i];
+  if (info) for (int i = 0; i < 8; ++i) info->curveC[i] = tcvC[i];
   if (usedBlocks) { usedBlocks->clear(); std::vector<int> seen(nx * ny, 0); for (auto& e : sel) if (!seen[e.blk]++) { usedBlocks->push_back(cands[e.blk].gx); usedBlocks->push_back(cands[e.blk].gy); } }
   if (info) { float t = 0; for (int b = 0; b < kBands; ++b) t += out[0][b] * out[0][b]; info->temporal = true; info->blocks = (int)sel.size(); info->temporalTotal = std::sqrt(t); }
   return true;

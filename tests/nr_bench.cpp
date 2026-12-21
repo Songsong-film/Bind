@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     }
     AutoTune at = auto_tune(sg, !nbs.empty(), coef);
     if (std::getenv("NR_BENCH_DIAG")) std::printf("   auto_tune: lumaNR %.0f chromaNR %.0f detail %.0f temporal %d\n", at.lumaNR, at.chromaNR, at.detail, at.temporal);
-    KV kv; kv["temporal"] = std::to_string(std::min(at.temporal, c)); kv["lumaNR"] = std::to_string(at.lumaNR); kv["chromaNR"] = std::to_string(at.chromaNR); kv["detail"] = std::to_string(at.detail); kv["hasProfile"] = "1"; kv["profTemporal"] = pinfo.temporal ? "1" : "0"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8);
+    KV kv; kv["temporal"] = std::to_string(std::min(at.temporal, c)); kv["lumaNR"] = std::to_string(at.lumaNR); kv["chromaNR"] = std::to_string(at.chromaNR); kv["detail"] = std::to_string(at.detail); kv["hasProfile"] = "1"; kv["profTemporal"] = pinfo.temporal ? "1" : "0"; kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); kv["curveC"] = floats_to_str(pinfo.curveC, 8);
     for (auto& p : user) kv[p.first] = p.second;
     RenderJob J; params_from_settings(kv, J.P); J.nFrames = s.frames; J.centerIdx = c;
     for (int t = 0; t < s.frames; ++t) J.frames[t] = ImgRef{ noisy[t].data(), W * 16, 0, 0, W, H };

@@ -83,6 +83,7 @@ NR_FN float nr_at(GP const float* p, int w, int h, int x, int y) { return p[nr_c
 
 /* brightness dependent noise scale: piecewise linear over luma 0..1 (8 points) */
 #define NR_CURVE_AT(ln) nr_curve2(a.f[F_CURVE], a.f[F_CURVE+1], a.f[F_CURVE+2], a.f[F_CURVE+3], a.f[F_CURVE+4], a.f[F_CURVE+5], a.f[F_CURVE+6], a.f[F_CURVE+7], ln)
+#define NR_CURVEC_AT(ln) nr_curve2(a.f[F_CURVEC], a.f[F_CURVEC+1], a.f[F_CURVEC+2], a.f[F_CURVEC+3], a.f[F_CURVEC+4], a.f[F_CURVEC+5], a.f[F_CURVEC+6], a.f[F_CURVEC+7], ln)   /* chroma: its own curve */
 NR_FN float nr_curve2(float c0, float c1, float c2, float c3, float c4, float c5, float c6, float c7, float ln) {
   float t = ln < 0.0f ? 0.0f : (ln > 1.0f ? 1.0f : ln); t *= 7.0f;
   int i = (int)t; if (i > 6) i = 6; float fr = t - (float)i;
@@ -131,6 +132,7 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
         if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
       }
       float sc = NR_CURVE_AT(c[0] * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
+      float scC = NR_CURVEC_AT(c[0] * 0.57735027f), isC2 = 1.0f / (scC * scC);
       float own, ownC, ownF;
       {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
         float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
@@ -141,7 +143,7 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
       for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
         float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
         float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
-        D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * is2;
+        D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * (ch == 0 ? is2 : isC2);
       }
       const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
       float gd[9]; float gm = 0.0f;
@@ -547,7 +549,8 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float c0 = cen[i], c1 = cen[px + i], c2 = cen[2 * px + i];
   /* brightness dependent noise: scale sigma by curve(luma) */
   float sc = NR_CURVE_AT(c0 * 0.57735027f); float is2 = 1.0f / (sc * sc);
-  float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * is2, inv2 = a.f[F_INV + 2] * is2;
+  float scC = NR_CURVEC_AT(c0 * 0.57735027f), isC2 = 1.0f / (scC * scC);   /* chroma noise follows its own brightness curve */
+  float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * isC2, inv2 = a.f[F_INV + 2] * isC2;
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
   float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
   int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME]; int useFB = a.i[I_MVP] > 0;
@@ -719,7 +722,7 @@ NR_END
 NR_KERNEL(k_shrink) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, rad = a.i[I_RAD];
   float g = arena[a.i[I_G] + i];
-  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f);
+  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f), scC = NR_CURVEC_AT(arena[a.i[I_L] + i] * 0.57735027f);
   float gate = a.f[F_DETAIL] * arena[a.i[I_S] + i];
   for (int c = 0; c < 3; ++c) {
     GP const float* D = arena + a.i[I_A] + c * px;
@@ -727,7 +730,7 @@ NR_KERNEL(k_shrink) NR_BEGIN NR_GUARD
     int stp = a.i[I_STEP] > 0 ? a.i[I_STEP] : 1;     /* dilated window: neighbours are spaced like the a-trous level */
     for (int j = -rad; j <= rad; ++j) for (int k = -rad; k <= rad; ++k) { float v = nr_at(D, w, h, x + k * stp, y + j * stp); E += v * v; ++n; }
     E /= (float)n;
-    float T = a.f[F_T0 + c] * g * sc, T2 = T * T;
+    float T = a.f[F_T0 + c] * g * (c == 0 ? sc : scC), T2 = T * T;
     float gw = E > 1e-20f ? fmaxf(0.0f, E - T2) / E : 0.0f;
     gw = gw + (1.0f - gw) * gate;                    /* protect structured areas */
     float v0 = D[i], amt = a.f[F_AMT + c], sh = a.f[F_SH + c];
@@ -783,7 +786,7 @@ NR_END
 NR_KERNEL(k_wien2) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, rad = a.i[I_RAD];
   float g = arena[a.i[I_G] + i];
-  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f);
+  float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f), scC = NR_CURVEC_AT(arena[a.i[I_L] + i] * 0.57735027f);
   float gate = a.f[F_W2GATE] * a.f[F_DETAIL] * arena[a.i[I_S] + i];
   int stp = a.i[I_STEP] > 0 ? a.i[I_STEP] : 1;
   for (int c = 0; c < 3; ++c) {
@@ -792,7 +795,7 @@ NR_KERNEL(k_wien2) NR_BEGIN NR_GUARD
     for (int j = -rad; j <= rad; ++j) for (int k = -rad; k <= rad; ++k) { float v = nr_at(DO, w, h, x + k * stp, y + j * stp); E += v * v; ++n; }
     E /= (float)n;
     float o0 = DO[i]; E = 0.5f * (E + o0 * o0);              /* weight the centre coefficient more */
-    float T = a.f[F_T0 + c] * g * sc, T2 = a.f[F_W2K] * T * T;
+    float T = a.f[F_T0 + c] * g * (c == 0 ? sc : scC), T2 = a.f[F_W2K] * T * T;
     float gw = E / (E + T2 + 1e-20f);
     gw = gw + (1.0f - gw) * gate;
     float v0 = arena[a.i[I_A] + c * px + i], amt = a.f[F_AMT + c], sh = a.f[F_SH + c];
@@ -855,12 +858,13 @@ NR_KERNEL(k_dctw) NR_BEGIN NR_GUARD
   for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) { gm += nr_at(G, w, h, x0 + i, y0 + j); gs += nr_at(SG, w, h, x0 + i, y0 + j); }
   gm *= (1.0f / 64.0f); float gr = gs * (1.0f / 64.0f) * a.f[F_DCTRG];   
   float tb[64], pb[64], sb[64];
-  float kn = a.f[F_DCTK], beta = a.f[F_DCTB], low = a.f[F_DCTLOW], wblk = 1.0f, sc = 1.0f;
+  float kn = a.f[F_DCTK], beta = a.f[F_DCTB], low = a.f[F_DCTLOW], wblk = 1.0f, sc = 1.0f, scC = 1.0f;
   for (int c = 0; c < 3; ++c) {
     GP const float* T = arena + a.i[I_A] + c * px; GP const float* P1 = arena + a.i[I_B] + c * px; GP const float* P2 = arena + a.i[I_C] + c * px;
     for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) { tb[j * 8 + i] = nr_at(T, w, h, x0 + i, y0 + j); pb[j * 8 + i] = nr_at(P1, w, h, x0 + i, y0 + j) + nr_at(P2, w, h, x0 + i, y0 + j); }
     nr_dct8(tb, sb, 0); nr_dct8(pb, sb, 0);
-    if (c == 0) sc = NR_CURVE_AT(pb[0] * 0.125f * 0.57735027f);   /* block mean luma (DC / 8) */
+    if (c == 0) { sc = NR_CURVE_AT(pb[0] * 0.125f * 0.57735027f); scC = NR_CURVEC_AT(pb[0] * 0.125f * 0.57735027f); }   /* block mean luma (DC / 8) */
+    else sc = scC;
     float amt = a.f[F_AMT + c], nf = gm * sc, rn = 0.0f, sn = 0.0f, pr = a.f[F_DCTR];
     if (a.f[F_DCTRA] > 0.0f) {   /* pilot residual noise: with P = S + Np (Np a smoothed copy of the noise N), E (T - P)^2 = s^2 - E Np^2 where no signal was lost */
       float dd = 0.0f, ss = 0.0f;
