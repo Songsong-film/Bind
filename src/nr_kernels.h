@@ -12,6 +12,8 @@
   #define fabsf(v) fabs(v)
   #define sqrtf(v) sqrt(v)
   #define expf(v) exp(v)
+  #define logf(v) log(v)
+  #define floorf(v) floor(v)
   #define fminf(p, q) fmin(p, q)
   #define fmaxf(p, q) fmax(p, q)
   #define NR_F2U(v) as_uint(v)
@@ -25,6 +27,8 @@
   #define fabsf(v) fabs(v)
   #define sqrtf(v) sqrt(v)
   #define expf(v) exp(v)
+  #define logf(v) log(v)
+  #define floorf(v) floor(v)
   #define fminf(p, q) fmin(p, q)
   #define fmaxf(p, q) fmax(p, q)
   #define NR_F2U(v) as_type<uint>(v)
@@ -416,11 +420,11 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   int selx[2], sely[2], chk = 0, mov = 0;                 /* offset each reference frame used at this pixel; chk/mov: block motion around this pixel checked / found */
   selx[0] = 0; sely[0] = 0; selx[1] = 0; sely[1] = 0;
   for (int it = 0; it < (farMask ? 2 * nN : nN); ++it) {  /* near frames first, then the far frames along the extrapolated near-frame offset */
-    int n = it < nN ? it : it - nN, far = (farMask >> n) & 1;
-    if (far != (it >= nN)) continue;
+    int n = it < nN ? it : it - nN, isFar = (farMask >> n) & 1;
+    if (isFar != (it >= nN)) continue;
     if (info[(n + 1) * NR_INFO_STRIDE] < 0.5f) continue;
     int fvx = 0, fvy = 0;
-    if (far) {                                            /* far frame: offset = the reference near frame's offset x dt / dt' (no search) */
+    if (isFar) {                                          /* far frame: offset = the reference near frame's offset x dt / dt' (no search) */
       int code = (a.i[I_TFARP + (n >> 1)] >> ((n & 1) * 15)) & 0x7fff, m = code & 31, dtn = (code >> 5) & 31, dtm = (code >> 10) & 31;
       int r = m == refA ? 0 : 1;
       if (dtm == 0 || (m != refA && m != refB) || !((okm >> r) & 1)) continue;
@@ -460,14 +464,14 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     /* default vector: zero, or (fb) the motion that forward and backward search agree on around this block. Samples along it are
        averaged without a search unless the patch disagrees, like zero in a static shot; any other vector must beat it by the bias */
     int pvx = fvx, pvy = fvy;
-    if (useFB && !far) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
+    if (useFB && !isFar) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
     GP const float* mvn = arena + a.i[I_MVF] + n * bw * bh * 2;
     float e[3]; int cx = pvx, cy = pvy, ux = pvx, uy = pvy;   /* ux, uy: offset of the averaged samples */
     float D = nr_distFull(cen, nbn, px, w, h, x, y, pvx, pvy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
     float DG = 0.0f;                                     /* guide distance of the chosen offset */
     if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, pvx, pvy, fo0, ginv0, lf);
-    int needS = far ? 0 : (useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]));   /* static areas skip the search (threshold calibrated to the noise) */
-    if (!needS && !far && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
+    int needS = isFar ? 0 : (useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]));   /* static areas skip the search (threshold calibrated to the noise) */
+    if (!needS && !isFar && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
       for (int q = 0; q < 4; ++q) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; int mx = (int)mvn[(byy * bw + bxx) * 2], my = (int)mvn[(byy * bw + bxx) * 2 + 1]; if ((mx != 0 || my != 0) && (mx != pvx || my != pvy)) needS = 1; }
     }
     if (needS) {
@@ -497,7 +501,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
     if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
-    if (!far && (n == refA || n == refB)) { int r = n == refA ? 0 : 1; selx[r] = ux; sely[r] = uy; if (wt > 0.3f) okm |= 1 << r; }
+    if (!isFar && (n == refA || n == refB)) { int r = n == refA ? 0 : 1; selx[r] = ux; sely[r] = uy; if (wt > 0.3f) okm |= 1 << r; }
     float rel = info[(n + 1) * NR_INFO_STRIDE + 6];      /* noise power of this frame relative to the centre */
     wt *= info[(n + 1) * NR_INFO_STRIDE + 5];
     acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
