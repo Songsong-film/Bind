@@ -202,6 +202,27 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
     }
   }
   info[5] = fw; info[6] = rel;
+  if (x == 0) {                                           /* the centre row (+5) holds the median relative power over centre + neighbours: the profile describes a typical frame */
+    float rv[NR_MAXNB + 1]; int nr = 0; rv[nr++] = 1.0f;
+    for (int f2 = 1; f2 <= a.i[I_W] && nr <= NR_MAXNB; ++f2) {
+      float r2 = 1.0f;
+      if (a.f[F_FWG] > 0.0f && a.f[F_SCMAX] > 0.0f) {
+        GP const float* st2 = arena + a.i[I_STAT] + f2 * rows * NR_STATROW; float c2[NR_HBINS], q2[NR_HBINS], hn2 = 0.0f;
+        for (int k = 0; k < NR_HBINS; ++k) { c2[k] = 0.0f; q2[k] = 0.0f; }
+        for (int r = 0; r < rows; ++r) for (int k = 0; k < NR_HBINS; ++k) { c2[k] += st2[r * NR_STATROW + 6 + 2 * NR_HBINS + k]; q2[k] += st2[r * NR_STATROW + 6 + 3 * NR_HBINS + k]; }
+        for (int k = 0; k < NR_HBINS; ++k) hn2 += c2[k];
+        if (hn2 > 0.0f) { r2 = nr_hq25(q2, hn2) / nr_hq25(c2, hn2); r2 = r2 < 0.25f ? 0.25f : (r2 > 4.0f ? 4.0f : r2); }
+      }
+      rv[nr++] = r2;
+    }
+    for (int k = 1; k < nr; ++k) { float t = rv[k]; int j = k - 1; while (j >= 0 && rv[j] > t) { rv[j + 1] = rv[j]; --j; } rv[j + 1] = t; }
+    arena[a.i[I_INFO] + 5] = (nr & 1) ? rv[nr / 2] : 0.5f * (rv[nr / 2 - 1] + rv[nr / 2]);
+  }
+  /* moving fraction: share of samples whose guide distance at the zero vector is far beyond noise (10x the pure-noise 25% quantile).
+     A pan or a moving camera shows it over most of the textured picture; flat areas cannot show motion, so the frame-level number decides for them */
+  float hgn = 0.0f, hgm = 0.0f, thr = 10.0f * a.f[F_TGQ];
+  for (int k = 0; k < NR_HBINS; ++k) { hgn += hg[k]; if (0.0625f * expf(0.34657359f * (float)k) >= thr) hgm += hg[k]; }
+  info[7] = hgn > 0.0f ? hgm / hgn : 0.0f;
 NR_END
 
 NR_FN float nr_median(PV float* v, int n) {
@@ -215,7 +236,7 @@ NR_KERNEL(k_dust) NR_BEGIN NR_GUARD
   GP float* out = arena + a.i[I_C];
   float c[3]; c[0] = cen[i]; c[1] = cen[px + i]; c[2] = cen[2 * px + i];
   float med[3]; med[0] = c[0]; med[1] = c[1]; med[2] = c[2];
-  float v[12]; int n = 0, hit = 0;
+  float v[NR_MAXNB]; int n = 0, hit = 0;
   for (int k = 0; k < nN; ++k) if (info[(k + 1) * NR_INFO_STRIDE] > 0.5f) ++n;
   if (n >= 3) {
     float sigY = a.f[F_SIGY];
@@ -384,15 +405,51 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * is2, inv2 = a.f[F_INV + 2] * is2;
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
   float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
-  float relv[13];
   int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME]; int useFB = a.i[I_MVP] > 0;
   int guideOff = a.i[I_TGD]; int useG = guideOff > 0;     /* guide matching: offsets are chosen on lightly blurred luma, so the choice barely depends on the noise of the averaged samples */
   GP const float* gcen = arena + guideOff;
   int bx0 = x >> 4, by0 = y >> 4;
   int bxa = nr_clampi(bx0 + (((x & 15) < 8) ? -1 : 1), 0, bw - 1), bya = nr_clampi(by0 + (((y & 15) < 8) ? -1 : 1), 0, bh - 1);
   bx0 = nr_clampi(bx0, 0, bw - 1); by0 = nr_clampi(by0, 0, bh - 1);
-  for (int n = 0; n < nN; ++n) {
+  int farMask = a.i[I_TFAR], okm = 0;                   /* okm: bit r = reference frame r (0: before, 1: after the centre) was averaged with a clear weight */
+  int refA = a.i[I_TFARREF], refB = a.i[I_TFARREF + 1];   /* reference near frames (slots), -1 = none */
+  int selx[2], sely[2], chk = 0, mov = 0;                 /* offset each reference frame used at this pixel; chk/mov: block motion around this pixel checked / found */
+  selx[0] = 0; sely[0] = 0; selx[1] = 0; sely[1] = 0;
+  for (int it = 0; it < (farMask ? 2 * nN : nN); ++it) {  /* near frames first, then the far frames along the extrapolated near-frame offset */
+    int n = it < nN ? it : it - nN, far = (farMask >> n) & 1;
+    if (far != (it >= nN)) continue;
     if (info[(n + 1) * NR_INFO_STRIDE] < 0.5f) continue;
+    int fvx = 0, fvy = 0;
+    if (far) {                                            /* far frame: offset = the reference near frame's offset x dt / dt' (no search) */
+      int code = (a.i[I_TFARP + (n >> 1)] >> ((n & 1) * 15)) & 0x7fff, m = code & 31, dtn = (code >> 5) & 31, dtm = (code >> 10) & 31;
+      int r = m == refA ? 0 : 1;
+      if (dtm == 0 || (m != refA && m != refB) || !((okm >> r) & 1)) continue;
+      if (a.f[F_TFARS] > 0.0f) {                          /* static only: a mostly still frame pair, the reference frame used the zero offset here and no block within 2 shows agreed motion */
+        if (info[(m + 1) * NR_INFO_STRIDE + 7] > a.f[F_TFARS]) continue;
+        if (selx[r] != 0 || sely[r] != 0) continue;
+        if (useFB) {
+          if (!((chk >> r) & 1)) {
+            chk |= 1 << r; int mv = 0; GP const float* pr = arena + a.i[I_MVP] + m * bw * bh * 2;
+            for (int j = -2; j <= 2; ++j) for (int q = -2; q <= 2; ++q) { int k2 = (nr_clampi(by0 + j, 0, bh - 1) * bw + nr_clampi(bx0 + q, 0, bw - 1)) * 2; if (pr[k2] != 0.0f || pr[k2 + 1] != 0.0f) mv = 1; }
+            if (mv) mov |= 1 << r;
+          }
+          if ((mov >> r) & 1) continue;
+        }
+      }
+      fvx = (int)floorf((float)(selx[r] * dtn) / (float)dtm + 0.5f); fvy = (int)floorf((float)(sely[r] * dtn) / (float)dtm + 0.5f);
+      if (a.i[I_DS] > 0) {                                /* low-frequency check on the 1/4-res planes: a wrong extrapolation shifts smooth content, which the raw 3x3 patch cannot see under the noise */
+        int dw = a.i[I_DSW], dh = a.i[I_DSH], qx = x >> 2, qy = y >> 2;
+        GP const float* dc = arena + a.i[I_DS]; GP const float* df = dc + (n + 1) * dw * dh; GP const float* dn = dc + (m + 1) * dw * dh;
+        int fx = (int)floorf(fvx * 0.25f + 0.5f), fy = (int)floorf(fvy * 0.25f + 0.5f), mx = (int)floorf(selx[r] * 0.25f + 0.5f), my = (int)floorf(sely[r] * 0.25f + 0.5f);
+        float fof = info[(n + 1) * NR_INFO_STRIDE + 1], fon = info[(m + 1) * NR_INFO_STRIDE + 1], sf = 0.0f, sn = 0.0f;
+        for (int j = -1; j <= 1; ++j) for (int q = -1; q <= 1; ++q) {
+          float v = nr_at(dc, dw, dh, qx + q, qy + j);
+          float e1 = nr_at(df, dw, dh, qx + q + fx, qy + j + fy) + fof - v, e2 = nr_at(dn, dw, dh, qx + q + mx, qy + j + my) + fon - v;
+          sf += e1 * e1; sn += e2 * e2;
+        }
+        if (sf > a.f[F_TFARR] * sn + 0.5625f / inv0) continue;   /* floor: 9 samples x half the noise variance of a 4x4 mean */
+      }
+    }
     ++used;
     GP const float* nbn = nb + n * 3 * px;
     GP const float* gnb = arena + guideOff + (n + 1) * px;
@@ -402,15 +459,15 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     float rinv0 = inv0 * iR, rinv1 = inv1 * iR, rinv2 = inv2 * iR, ginv0 = inv0 * iGd, yinv0 = useG ? ginv0 : rinv0;
     /* default vector: zero, or (fb) the motion that forward and backward search agree on around this block. Samples along it are
        averaged without a search unless the patch disagrees, like zero in a static shot; any other vector must beat it by the bias */
-    int pvx = 0, pvy = 0;
-    if (useFB) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
+    int pvx = fvx, pvy = fvy;
+    if (useFB && !far) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
     GP const float* mvn = arena + a.i[I_MVF] + n * bw * bh * 2;
-    float e[3]; int cx = pvx, cy = pvy;
+    float e[3]; int cx = pvx, cy = pvy, ux = pvx, uy = pvy;   /* ux, uy: offset of the averaged samples */
     float D = nr_distFull(cen, nbn, px, w, h, x, y, pvx, pvy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
     float DG = 0.0f;                                     /* guide distance of the chosen offset */
     if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, pvx, pvy, fo0, ginv0, lf);
-    int needS = useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]);   /* static areas skip the search (threshold calibrated to the noise) */
-    if (!needS && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
+    int needS = far ? 0 : (useG ? (DG > a.f[F_TGSKIP]) : (D > a.f[F_TSKIP]));   /* static areas skip the search (threshold calibrated to the noise) */
+    if (!needS && !far && useME && a.f[F_MVSKIP] > 0.0f) {      /* ... unless a block vector says this area moves: a smooth gradient that shifted is far below the noise of the raw patch, but not below the guide's */
       for (int q = 0; q < 4; ++q) { int bxx = (q & 1) ? bxa : bx0, byy = (q & 2) ? bya : by0; int mx = (int)mvn[(byy * bw + bxx) * 2], my = (int)mvn[(byy * bw + bxx) * 2 + 1]; if ((mx != 0 || my != 0) && (mx != pvx || my != pvy)) needS = 1; }
     }
     if (needS) {
@@ -434,21 +491,20 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
         float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
         if (useG) {                                      /* the guide decided: take the searched offset only if it beats the default offset there */
           float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, ginv0, lf);
-          if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
-        } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; }
+          if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; ux = bx; uy = by; }
+        } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; ux = bx; uy = by; }
       }
     }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
     if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
+    if (!far && (n == refA || n == refB)) { int r = n == refA ? 0 : 1; selx[r] = ux; sely[r] = uy; if (wt > 0.3f) okm |= 1 << r; }
     float rel = info[(n + 1) * NR_INFO_STRIDE + 6];      /* noise power of this frame relative to the centre */
     wt *= info[(n + 1) * NR_INFO_STRIDE + 5];
     acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
     ws += wt; w2 += wt * wt * rel;
-    if (used <= 12) relv[used - 1] = rel;
   }
-  /* residual noise in units of the profile: the profile describes a typical frame, so the centre's own noise power is 1 / median(relative powers) */
-  float med = 1.0f;
-  if (used > 0) { relv[used < 12 ? used : 12] = 1.0f; med = nr_median(relv, (used < 12 ? used : 12) + 1); }
+  /* residual noise in units of the profile: the profile describes a typical frame, so the centre's own noise power is 1 / median(relative powers) (k_statfin) */
+  float med = used > 0 ? info[5] : 1.0f;
   float g = sqrtf(w2 / med) / ws;
   GP float* out = arena + a.i[I_C];
   out[i] = c0 + amount * (acc0 / ws - c0); out[px + i] = c1 + amount * (acc1 / ws - c1); out[2 * px + i] = c2 + amount * (acc2 / ws - c2);

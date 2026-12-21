@@ -101,6 +101,7 @@ def main():
     ap.add_argument('--centers', default='30,60,90', help='센터 원시 프레임 번호들 (복제 프레임이면 그룹의 첫 프레임으로 맞춘다)')
     ap.add_argument('--cli', default='bind_cli'); ap.add_argument('--timeline', choices=['unique', 'raw'], default='unique'); ap.add_argument('--k', type=int, default=3)
     ap.add_argument('--profile', default='auto-t'); ap.add_argument('--no-auto-tune', action='store_true'); ap.add_argument('--png-dir'); ap.add_argument('--csv')
+    ap.add_argument('--time-order', action='store_true', help='프레임을 시간 순서로 넘긴다(센터가 가운데, 플러그인과 같음). 기본은 이전 방식(센터가 마지막) - 이전 기록과 비교할 때')
     a = ap.parse_args()
     gid, members = load_groups(a.dir); rows = []
     hdr = '%-6s %4s %5s | %7s %7s %6s | %5s %5s %5s | %5s | %s' % ('crop', 'ctr', 'nfr', 'mse_in', 'mse_out', 'dB', 'keep1', 'keep2', 'keep3', 'ratio', 'auto')
@@ -109,8 +110,9 @@ def main():
         for cs in a.centers.split(','):
             c = members[gid[int(cs)]][0]; nb, r = window(gid, members, c, a.k, a.timeline)
             with tempfile.TemporaryDirectory() as td:
-                paths = [os.path.join(a.dir, crop, 'f%04d.rimg' % i) for i in nb + [c]]; out = os.path.join(td, 'o.rimg')
-                info = run_cli(a.cli, paths, len(paths) - 1, out, ['gamma=0'] + a.settings, a.profile, not a.no_auto_tune); o = read_rimg(out)
+                order = sorted(nb + [c]) if a.time_order else nb + [c]   # time_order: 플러그인처럼 시간 순서로 넘긴다(센터가 가운데). 엔진은 목록 위치 차이를 프레임 간격으로 쓴다
+                paths = [os.path.join(a.dir, crop, 'f%04d.rimg' % i) for i in order]; out = os.path.join(td, 'o.rimg')
+                info = run_cli(a.cli, paths, order.index(c), out, ['gamma=0'] + a.settings, a.profile, not a.no_auto_tune); o = read_rimg(out)
             xt, xr = rd(a.dir, crop, c), rd(a.dir, crop, r); yt = luma(xt); warp, mask, _ = align(yt, luma(xr), xr); yr = luma(warp); yo = luma(o)
             e_in = float(np.mean((yt - yr)[mask] ** 2)); e_out = float(np.mean((yo - yr)[mask] ** 2))
             sy = float(np.sqrt(np.sum(np.square(info.get('sig', [0])))))

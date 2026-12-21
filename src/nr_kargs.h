@@ -4,9 +4,10 @@
 typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under the 1024-byte minimum OpenCL kernel parameter size */
 
 /* per-frame statistics layout (floats): one sample row = sums of d, d^2 (3+3) + two patch-distance histograms; the per-frame info table follows the rows */
+#define NR_MAXNB 24   /* most neighbour frames (2 x kMaxR) */
 #define NR_HBINS 16
 #define NR_STATROW (6 + 4 * NR_HBINS)   /* + own high-pass energy histograms of the centre and of the frame */
-#define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance; +5 weight factor from the frame's own noise level; +6 its noise power relative to the centre */
+#define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance; +5 weight factor from the frame's own noise level; +6 its noise power relative to the centre (centre row +5: median of these over all frames); +7 moving fraction (guide distance at the zero vector far beyond noise) */
 
 /* integer slots */
 #define I_W 0        /* launch grid width / height (set by backend) */
@@ -109,6 +110,11 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DCTRG 181   /* DCT Wiener: structure gate (block mean of I_M) x this lowers the pilot-noise subtraction (F_DCTR, F_DCTRA) */
 #define F_DCTRA 182  /* DCT Wiener: x the pilot residual noise fraction measured in the block, 1 - sum (T_k - P_k)^2 / sum s_k^2 (added to F_DCTR) */
 #define F_FWDG F_DTHR  /* k_stats: the own-noise histograms take samples whose guide distance is below this (same content in both frames) */
+#define I_TFAR I_OX  /* k_temporal: bit n set = neighbour slot n is a far frame (static only: default vector zero, no search) */
+#define I_TFARP I_SRC_C /* k_temporal: 12 ints (32..43), 15 bits per neighbour slot n: reference near slot | dt << 5 | reference dt << 10 (far frames). I_DS/I_DSW/I_DSH: 1/4-res luma planes, 0 = none */
+#define I_TFARREF (I_DST + 2) /* k_temporal: 2 ints (44, 45): slots of the reference near frames before / after the centre, -1 = none */
+#define F_TFARR F_DCONS /* k_temporal: a far frame is used where its 1/4-res 3x3 distance along the extrapolated offset is below this x that of its reference near frame */
+#define F_TFARS F_DAMT /* k_temporal: > 0 = far frames only on static pixels: moving fraction of the reference frame pair (info +7) at most this, reference offset zero, no agreed block motion within 2 blocks */
 #define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
 #define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */

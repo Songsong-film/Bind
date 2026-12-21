@@ -6,7 +6,7 @@
 #include "nr_kargs.h"   // NR_NVR
 namespace nr {
 constexpr int kBands = 5;                 // High, Mid, Low, VeryLow, UltraLow
-constexpr int kMaxR = 6;                  // 시간 필터 최대 반경
+constexpr int kMaxR = 12;                  // 시간 필터 최대 반경
 constexpr int kMaxFrames = 2 * kMaxR + 1;
 
 // 이미지 참조. CPU/CUDA: 데이터 포인터, OpenCL: cl_mem, Metal: id<MTLBuffer> (모두 void*로 전달)
@@ -43,6 +43,9 @@ struct Params {
   int   tGuide;                  // 시간 필터 가이드 매칭: 1 = 각 프레임을 가볍게 흐린 루마(가이드)로 모션 후보/오프셋을 고르고 거리 가중치를 더한다 (선택 편향 감소). 0 = 이전 방식
   float tScMax;                  // 프레임 쌍별로 잰 패치 거리 배율(실제/모델)의 상한. 0 = 재지 않음
   float mvSkip;                  // > 0: 블록 모션 벡터가 0 이 아닌 곳은 원본 패치 거리가 노이즈 수준이어도 오프셋 탐색을 한다 (완만한 그라디언트가 움직인 경우)
+  float tFarS;                   // > 0: 먼 프레임은 정지 화소에서만 (기준 프레임 쌍의 움직임 비율 <= tFarS, 기준 프레임 오프셋 0, 주변 2블록에 일치 모션 없음). 0 = 오프셋을 늘려 움직임도 따라간다
+  float tFarR;                   // 먼 프레임 저주파 검사 배율 (1/4 해상도 3x3 거리 <= tFarR x 가장 가까운 프레임의 거리). 음수 = 가까운 프레임 정지 조건도 요구
+  int tFar;                      // 먼 프레임 기준 간격: 센터와 간격이 이보다 크면 모션 추정 없이 정지 내용만 평균 (0 = 모든 프레임 모션 추정)
   float tFrameW;                 // 프레임별 노이즈 수준 가중: (센터 대비 프레임 노이즈 파워)^-tFrameW 를 시간 평균 가중치에 곱한다. 0 = 같은 가중 (이전 동작)
   int mvDt;                      // 빠른 패닝: 이웃 프레임 간격 dt 의 거친 탐색을 같은 쪽 가까운 프레임 벡터(x dt/dt')로 예측해 +-motion 범위를 프레임당 속도로 쓴다. 값 = 범위를 키우는 최대 간격 배수 (0/1 = 끔, 이전 동작)
   float fbTol; int fbRad, fbMin, fbMfr;  // 순/역 모션 일관성(기본 벡터 전파): 허용 오차(px, 0 = 끔), 기본 벡터를 모으는 블록 반경, 최소 일치 블록 수, 역방향 정밀 탐색 반경
