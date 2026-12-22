@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """AI 보정 CNN 학습 (엔진 결과 + 잔차 CNN). gen_samples.py 가 만든 표본(--ds 의 NAME.npz)에서 평가 크롭(ai_common.HOLD) 밖의 64px 패치로 학습하고
 평가 크롭에서 루마/색차 dB 를 낸다. 화면이 바뀌는 영역은 패치 단위 (입력-정답)/노이즈 비가 중앙값 3배 이상이면 뺀다.
-배포 가중치(src/nr_ai_weights.h): 기본값 그대로(32채널 10층, 6000회, 기본 표본 목록), 4코어 CPU 약 20분, 메모리 약 9 GB.
-  python tools/ai/train.py --prof PROFILE --out model.pt
+디테일 손실 벌점(--keepw): 정답의 미세 대역(1, 2) 신호 중 결과가 되살리지 못한 몫(sum bg^2 - sum bz*bg, MSE 단위)을 배치마다 더한다.
+MSE 만으로 학습하면 불확실한 미세 디테일을 줄여(위너 수축) keep 이 엔진보다 낮아진다. 움직이는 물체 표본(o*)에는 벌점을 주지 않는다(주면 물체 질감이 정답보다 날카로워짐).
+배포 가중치(src/nr_ai_weights.h) = 두 단계, 4코어 CPU 약 20분 + 7분, 메모리 약 9 GB:
+  python tools/ai/train.py --prof PROFILE --out mse.pt                                   # 1단계: MSE 만 (32채널 10층, 6000회, 기본 표본 목록)
+  python tools/ai/train.py --prof PROFILE --init mse.pt --it 3000 --lr 3e-4 --keepw 5 --out model.pt   # 2단계: 디테일 벌점
   python tools/ai/export_weights.py model.pt src/nr_ai_weights.h"""
 import sys, os, glob, time, argparse, numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from ai_common import *
 ap = argparse.ArgumentParser(); ap.add_argument('--C', type=int, default=32); ap.add_argument('--L', type=int, default=10); ap.add_argument('--it', type=int, default=6000)
 ap.add_argument('--ps', type=int, default=64); ap.add_argument('--bs', type=int, default=24); ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--out', default='m.pt'); ap.add_argument('--prof', required=True); ap.add_argument('--ds', default='/tmp/ai/ds')
+ap.add_argument('--init', default=''); ap.add_argument('--keepw', type=float, default=0.0); ap.add_argument('--kb2', type=float, default=0.5)
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.set_num_threads(4); torch.manual_seed(0); rng = np.random.default_rng(0)
 prof = read_prof(a.prof)
@@ -32,11 +36,26 @@ for n in tr:
     d = D[n]; e = np.array([float(np.mean((d['xo'][y:y + ps, x:x + ps, 0].astype(np.float32) - d['g'][y:y + ps, x:x + ps, 0]) ** 2) / np.mean(d['sm'][y:y + ps, x:x + ps, 0].astype(np.float32) ** 2)) for y, x in cand])
     keep[n] = cand[e < np.median(e) * 3]
 print('kept', {n: len(v) for n, v in keep.items()}, flush=True)
-net = Net(a.C, a.L); opt = torch.optim.Adam(net.parameters(), lr=a.lr); sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.it)
+net = Net(a.C, a.L)
+if a.init: net.load_state_dict(torch.load(a.init))
+_K1 = torch.tensor([1, 4, 6, 4, 1], dtype=torch.float32) / 16   # static_eval.py 의 대역과 같은 B3 스플라인 a trous
+def _blur(y, st):
+    k = torch.zeros(4 * st + 1); k[::st] = _K1; n = len(k)
+    y = torch.nn.functional.conv2d(torch.nn.functional.pad(y, (n // 2, n // 2, 0, 0), mode='replicate'), k.view(1, 1, 1, n))
+    return torch.nn.functional.conv2d(torch.nn.functional.pad(y, (0, 0, n // 2, n // 2), mode='replicate'), k.view(1, 1, n, 1))
+def keep_pen(z, g, sel):
+    # 디테일 손실 벌점 (루마, 대역 1 과 2, 가중 1 / kb2): 정답 대역 신호 중 결과가 되살리지 못한 몫 / 화소 수
+    zy, gy = z[sel, :1], g[sel, :1]; p = 0.0; m = (slice(None), slice(None), slice(8, -8), slice(8, -8))
+    for j, w in enumerate((1.0, a.kb2)):
+        bz, bg = zy - _blur(zy, 1 << j), gy - _blur(gy, 1 << j); zy, gy = zy - bz, gy - bg
+        p = p + w * torch.relu((bg[m] ** 2).sum() - (bz[m] * bg[m]).sum()) / bg[m].numel()
+    return p
+PM = []   # 배치 원소마다 벌점 적용 여부 (움직이는 물체 표본 o* 은 제외)
+opt = torch.optim.Adam(net.parameters(), lr=a.lr); sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.it)
 def batch():
-    F, SM, O, G = [], [], [], []
+    F, SM, O, G = [], [], [], []; PM.clear()
     for _ in range(a.bs):
-        n = tr[rng.integers(len(tr))]; d = D[n]; y, x = keep[n][rng.integers(len(keep[n]))]
+        n = tr[rng.integers(len(tr))]; PM.append(not n.startswith('o')); d = D[n]; y, x = keep[n][rng.integers(len(keep[n]))]
         sl = (slice(y, y + ps), slice(x, x + ps)); F.append(d['f'][sl]); SM.append(d['sm'][sl]); O.append(d['oo'][sl]); G.append(d['g'][sl])
     t = lambda L: torch.from_numpy(np.stack(L).astype(np.float32)).permute(0, 3, 1, 2)
     F, SM, O, G = t(F), t(SM), t(O), t(G)
@@ -62,7 +81,9 @@ def show(res): return ' '.join('%s Y %.2f->%.2f C %.2f->%.2f' % (n, *v) for n, v
 print('init', show(evaluate(net)), flush=True)
 t0 = time.time(); run = 0
 for it in range(1, a.it + 1):
-    F, SM, O, G = batch(); r = net(F, SM); loss = ((O + r - G) ** 2).mean()
+    F, SM, O, G = batch(); r = net(F, SM); mse = ((O + r - G) ** 2).mean()
+    # 벌점이 있을 때만 MSE 를 화소당 세 채널 합(x3)으로 써서 벌점(화소당 루마)과 단위를 맞춘다. 벌점이 없으면 1단계 손실은 예전과 같다
+    loss = mse if a.keepw <= 0 else mse * 3 + a.keepw * keep_pen(O + r, G, torch.tensor(PM))
     opt.zero_grad(); loss.backward(); opt.step(); sched.step(); run = 0.98 * run + 0.02 * loss.item()
     if it % 200 == 0: print('it %d loss %.3e  %.0fs' % (it, run, time.time() - t0), flush=True)
     if it % 1000 == 0 or it == a.it: print('val', show(evaluate(net)), flush=True); torch.save(net.state_dict(), a.out)
