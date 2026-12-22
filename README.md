@@ -16,6 +16,8 @@ Temporal Frames (+/-)          2
 Preserve Detail (%)           50
 Sharpen (%)                    0
 Blend Original (%)             0
+AI Refinement (GPU recommended) 끔
+AI Strength (%)               70
 View                    Result / Original / Removed Noise / Temporal Mask / Y·Cr·Cb Noise (Enhanced) / Y | Cr | Cb Noise Panels
 ▸ Channel Noise View (접힘): Noise View Source · Noise View Contrast · Panels: Strip Position
 ▸ Advanced (접힘): Quality(Fast/Balanced/High) · Input Gamma · Noise Level Adjust · Generic Noise · Motion Range · Coarse Noise · Flicker · Repeated Frames · Dust and Scratches · Tile Memory
@@ -34,6 +36,26 @@ OpenFX 플러그인은 호스트 안에 임의의 창을 넣을 수 없어서, *
 3. **Apply** 를 누르면 창이 닫히면서 프로파일과 설정이 플러그인 파라미터에 바로 들어갑니다. (프로파일러 창이 열려 있는 동안 Resolve 는 기다립니다. Cancel 이나 창 닫기는 아무것도 바꾸지 않습니다.)
 - **Quick Auto Profile**: 창 없이 현재 프레임에서 바로 프로파일 생성.
 - 프로파일러의 미리보기는 CPU로 계산하므로 작은 박스(기본 512px)로 제한됩니다. 시간 필터 미리보기는 프레임 중앙 1920×1080 영역(흰 테두리) 안에서만 가능합니다.
+
+## 다음 버전(미출시) 업데이트: AI 보정 (고전 엔진 + 작은 CNN)
+고전 엔진(시간 필터 → NLM·웨이블릿·DCT 위너)의 결과를 작은 합성곱 신경망이 한 번 더 다듬습니다. 신경망은 엔진 결과를 대신 만들지 않고, 엔진이 남긴 오차만 고칩니다(잔차 보정).
+- **설정**: 메인 메뉴 `AI Refinement (GPU recommended)`(기본 끔), `AI Strength (%)`(기본 70, 0 이면 끈 것과 같음). 내부 키: `ai`, `aiAmt`.
+- **구조**: 3x3 합성곱 10층, 32채널, ReLU (가중치 8.6만 개, `src/nr_ai_weights.h` 에 내장, 별도 파일이나 런타임 없음). 입력은 엔진 결과의 고주파, (원본 − 엔진 결과)/노이즈, 밝기별 노이즈 크기, 밝기(10채널). 출력은 노이즈 표준편차 단위의 YCbCr 보정 x 세기. 모든 백엔드가 같은 커널(`k_ai`)을 쓰고, 프레임을 128행 띠로 나눠 계산해 메모리는 띠 2개분만 더 씁니다.
+- **학습**: DSCF3615 (F-log2 ISO 6400 4K, 삼각대 56프레임). 정답 = 창 밖 프레임 평균, 정지·단일 프레임·패닝 4종·움직이는 물체(가림) 6종 표본. 평가 크롭은 학습에서 뺐습니다. 도구: `tools/ai/` (make_dataset.sh → train.py → export_weights.py).
+- 측정(기본 프로파일, lumaNR 54 / chromaNR 88 / detail 46 / temporal 4, `AI Strength` 70, 평가 크롭은 학습에 쓰지 않은 영역):
+
+| 평가 | AI 끔 | AI 켬 |
+|---|---|---|
+| 정지 7크롭 루마 / 색차 | +11.67 / +8.82 dB | **+13.00 / +8.88 dB** |
+| 패닝 (12,4)px/프레임 | +11.30 dB | **+12.95 dB** |
+| 패닝 (3,1)px/프레임 | +11.01 dB | **+12.60 dB** |
+| 움직이는 물체 (3,1) / 가림 영역 | +10.74 / +8.20 dB | **+11.99 / +8.89 dB** |
+| 단일 프레임 (temporal 0) | +2.99 dB | **+6.25 dB** |
+| RED Noise Test.mov (다른 카메라, 학습 안 함) 오차 | 774.6 | **767.1** |
+
+- **속도**: 픽셀당 약 17만 번 곱셈-덧셈. CPU(4코어) 4K 약 90초/프레임이라 사실상 GPU 전용입니다. GPU 는 이 환경에 없어 측정하지 못했습니다(추정 4K 1초 안팎). OpenCL(pocl) 결과는 CPU 와 일치(최대 차이 2e-6, CI `opencl-parity`). CUDA·Metal 은 같은 커널이지만 실기 미검증입니다.
+- **한계**: 한 카메라(후지 F-log2) 영상으로 학습했습니다. 다른 카메라(RED)에서도 좋아졌지만 폭은 작습니다. 가장 미세한 대역의 디테일 보존 지표(keep)는 정지 0.955 → 0.904 로 내려갑니다(오차는 줄지만 정답보다 약간 매끈함; 세기를 낮추면 줄어듦). 실제 영상에서는 강한 경계 주변도 오차가 줄었지만, 흰 노이즈를 얹은 합성 영상(학습 분포 밖)에서는 강한 경계 주변 오차가 늘었습니다(평탄부는 20% 줄고 경계 주변은 30~90% 늚). 엔진 기본값이 바뀌면 가중치를 다시 학습하는 것이 좋습니다.
+- 검증: `tests/nr_ai_test.cpp`(CI): 세기 0 = 끈 것과 같음, 출력 유한, 정답 대비 오차가 나빠지지 않음, 부분 렌더 = 전체 렌더.
 
 ## 다음 버전(미출시) 업데이트: 압축 블록(색차 격자) 디블로킹
 ProRes·DNxHR 같은 인트라 코덱은 색차를 8x8 DCT 블록으로 압축합니다(4:2:2 면 화면에서 16x8 px). 고감도에서는 블록마다 색차 노이즈가 따로 양자화돼, 채널 노이즈 보기(Cr/Cb)에서 네모난 격자 무늬가 보이고 노이즈 제거 뒤에도 경계가 남았습니다(공간 필터는 블록 경계를 구조로 봅니다).

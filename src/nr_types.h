@@ -32,6 +32,8 @@ struct Params {
   float curve[8];                // 밝기(루마 0..1, 8점)별 노이즈 배율. 0이면 모두 1로 간주
   float curveC[8];               // 색차 노이즈의 밝기 곡선 (같은 형식). 0이면 루마 곡선을 쓴다 (색 곡선이 없는 예전 프로파일)
   float detail;                  // 디테일 보호 0..1 (구조가 뚜렷한 곳은 수축을 줄임)
+  int   ai;                      // AI 보정: 작은 CNN 이 고전 결과를 한 번 더 다듬는다 (k_ai, 공간 단계가 켜져 있을 때만)
+  float aiAmt;                   // AI 보정 세기 0..1
   int   motionRange;             // 모션 탐색 범위(px): 0=끔, 8/16/32
   int   nlm;                     // 공간 NLM 탐색 반경(0=끔)
   int   nlmSkipBands;            // NLM 사용 시 웨이블릿 수축을 건너뛸 하위 밴드 수 (예: 2 = High/Mid)
@@ -119,6 +121,7 @@ inline int halo_for(const Params& P) {
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)
   if (P.spatial && P.dctw > 0.f) h += 8;                             // DCT 위너: 8x8 블록이 한 화소를 덮는 범위
+  if (P.spatial && P.ai) h += 13;                                    // AI 보정: 3x3 합성곱 10층 + 특징의 5x5 상자 (NR_AI_R) + 1
   if (P.deblock && !noise_view_only(P)) h += 24;                      // 블록 디블로킹: 경계 계단(+-4px)과 반 블록 램프(8px), 구간 보간(블록 하나)
   return h < 2 ? 2 : h;
 }

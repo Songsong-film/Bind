@@ -1,4 +1,5 @@
 // nr_pipeline.cpp - 백엔드에 독립적인 타일 파이프라인 (호스트 로직)
+#include "nr_ai_weights.h"
 #include "nr_api.h"
 #include <algorithm>
 #include <cstdlib>
@@ -162,17 +163,26 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
 
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
   size_t budget = std::min(J.tileBytes, std::min(be.maxAllocBytes(), (size_t)6 << 30));
+  // AI 보정: 가중치(한 번 올림) + 띠(kAiStrip 행) 작업 평면 2 x NR_AI_C. 타일 평면과 따로 두어 타일 크기 계획을 바꾸지 않는다
+  const bool useAI = P.ai && P.aiAmt > 0.f && P.spatial && !nvOnly; const int kAiStrip = 128; size_t aiFloats = 0;
   TilePlan tp; void* arena = nullptr; size_t offStat = 0; int attempts = 0;
   for (int attempt = 0; attempt < 8 && !arena; ++attempt) {
     attempts = attempt + 1;
     tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = tp.extPx * planes;
-    if (offStat + statFloats >= (size_t)0x7fffffff) { budget /= 2; continue; }   // 커널 오프셋은 32비트
-    arena = be.alloc(offStat + statFloats);
-    if (!arena) { be.trim(); arena = be.alloc(offStat + statFloats); }
+    aiFloats = useAI ? (size_t)kAiWeightCount + (size_t)2 * NR_AI_C * (tp.coreW + 2 * Hh + 32) * kAiStrip : 0;
+    if (offStat + statFloats + aiFloats >= (size_t)0x7fffffff) { budget /= 2; continue; }   // 커널 오프셋은 32비트
+    arena = be.alloc(offStat + statFloats + aiFloats);
+    if (!arena) { be.trim(); arena = be.alloc(offStat + statFloats + aiFloats); }
     if (!arena) { if (budget <= ((size_t)64 << 20)) break; budget /= 2; }
   }
   if (!arena) { err = "out of memory (work buffer)"; if (outOfMemory) *outOfMemory = true; return false; }
   const size_t offInfo = offStat + (size_t)nU * rows * NR_STATROW;
+  const size_t offAiW = offStat + statFloats, offAiS = offAiW + kAiWeightCount;
+  if (useAI) for (int q = 0; q < kAiWeightCount; q += 176) {   // 가중치 올리기: 커널 인자(float 176개씩)로 arena 에 복사 (백엔드 공통, 프레임마다 약 490회)
+    KArgs u = mk(); const int n = std::min(176, kAiWeightCount - q); u.i[I_FIRST] = 0; u.i[I_A] = (int)offAiW; u.i[I_OX] = q;
+    for (int k = 0; k < n; ++k) u.f[k] = kAiWeights[q + k];
+    be.launch(K_AI, n, 1, u, arena, arena, arena, arena);
+  }
   const size_t offDb = offInfo + (size_t)nU * NR_INFO_STRIDE, offDbInfo = offDb + (size_t)2 * dbNB * NR_DBROW;
   const int coreW = tp.coreW, coreH = tp.coreH; const size_t extPx = tp.extPx;
   if (J.planOut) {
@@ -415,6 +425,24 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy; be.launch(K_DCTW, (ew + 15) / 8, (eh + 15) / 8, d, arena, arena, arena, arena); }
         d.i[I_FIRST] = 3; be.launch(K_DCTW, ew, eh, d, arena, arena, arena, arena);
       }
+    }
+    if (useAI && runS) {   // AI 보정: 띠마다 특징 -> 합성곱 10층 -> 보정(노이즈 std 단위 x sigma x 세기)을 oD 에 모은 뒤 결과(accOff)에 더한다
+      const int pad = NR_AI_R - 2, stepR = kAiStrip - 2 * pad, spx = ew * kAiStrip;
+      const int bufA = (int)offAiS, bufB = bufA + NR_AI_C * spx;
+      for (int r0 = -pad; r0 + pad < eh; r0 += stepR) {
+        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIOUT] = bufB; fa.i[I_STEP] = kAiStrip; fa.i[I_OY] = r0;
+        for (int c = 0; c < 3; ++c) fa.f[F_AIS0 + c] = P.sig0[c];
+        be.launch(K_AI, ew, kAiStrip, fa, arena, arena, arena, arena);
+        for (int l = 0; l < kAiLayers; ++l) {
+          KArgs cv = base(0); cv.i[I_FIRST] = 2; cv.i[I_STEP] = kAiStrip; cv.i[I_OY] = r0; cv.i[I_AIW] = (int)offAiW + kAiLayerOff[l];
+          cv.i[I_AICIN] = l == 0 ? NR_AI_NF : NR_AI_C; cv.i[I_AICOUT] = l == kAiLayers - 1 ? 3 : NR_AI_C; cv.i[I_AIRELU] = l < kAiLayers - 1;
+          cv.i[I_AIIN] = (l & 1) ? bufA : bufB; cv.i[I_AIOUT] = (l & 1) ? bufB : bufA;
+          be.launch(K_AI, ew, kAiStrip, cv, arena, arena, arena, arena);
+        }
+        KArgs fo = fa; fo.i[I_FIRST] = 3; fo.i[I_AIIN] = (kAiLayers & 1) ? bufA : bufB; fo.i[I_AIOUT] = oD; fo.f[F_AIAMT] = P.aiAmt;
+        be.launch(K_AI, ew, kAiStrip, fo, arena, arena, arena, arena);
+      }
+      KArgs s = base(0); s.i[I_A] = accOff; s.i[I_B] = oD; s.i[I_C] = accOff; s.i[I_HASB] = 1; be.launch(K_SUB, ew, eh, s, arena, arena, arena, arena);
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
     f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; finishArgs(f);
