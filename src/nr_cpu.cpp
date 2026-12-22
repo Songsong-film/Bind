@@ -12,7 +12,7 @@
 namespace nr {
 namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
-const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred, k_dctw, k_dbstat, k_dbfin, k_deblock, k_ai };
+const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred, k_dctw, k_dbstat, k_dbfin, k_deblock, k_ai, k_light, k_flow };
 
 struct HostPool {   // 큰 버퍼 재사용 (정책: nr_bufcache.h)
   std::mutex m; FreeList<float*> cache; std::map<float*, size_t> sizes;
@@ -118,27 +118,34 @@ template <class F> void parallel_for(int n, F f) {
   unsigned nt = std::max(1u, std::thread::hardware_concurrency()); std::vector<std::thread> th; for (unsigned i = 1; i < nt; ++i) th.emplace_back(work); work(); for (auto& t : th) t.join();
 }
 float curve_at(const float* cv, float L) { float t = std::min(1.f, std::max(0.f, L)) * 7.f; int i = std::min(6, (int)t); float f = t - i; return cv[i] * (1 - f) + cv[i + 1] * f; }
-// 밝기별 노이즈 곡선 (8점, 밝기 0..1). 점마다 가까운 밝기 블록들의 노이즈 중앙값을 쓴다(삼각 창, 폭 1/7).
-// 로그 촬영(F-log2, S-Log3, Log3G10 등)은 밝은 쪽 코드값 노이즈가 오히려 작아진다(로그 곡선이 압축). 예전의 선형 모델 sigma^2 = a + b*L (b >= 0)
-// 은 이 감소를 못 그려 곡선이 평평해졌고, 그러면 밝은 영역의 작은 노이즈가 전체 하위 백분위를 끌어내려 화면 대부분(어두운~중간 톤)의 노이즈를 절반 가까이로 과소 추정했다.
-// 데이터가 없는 점은 가장 가까운 점 값을 쓴다. 기준(1.0)은 블록 밝기 중앙값 위치.
+// 밝기별 노이즈 곡선 (8점, 밝기 0..1): 블록 노이즈를 렌더가 쓰는 꺾은선 모델에 직접 맞춘다(상대 오차 L1 = 중앙값처럼 이상 블록에 견고, 반복 가중 최소제곱).
+// 예전에는 점마다 가까운 블록들의 중앙값을 썼다. 로그 촬영은 화면 대부분이 한두 칸(예: 밝기 0.15~0.25)에 몰리고 그 안에서 노이즈가 크게 변하는데,
+// 양쪽 점이 모두 그 몰린 밝기의 값에 끌려가 곡선이 평평해졌다(ALEXA 35 LogC4: 밝기 0.14 -> 0.28 에서 실제 5.0 -> 3.0, 곡선은 10% 감소뿐).
+// 그러면 어두운 곳은 덜, 중간 밝기는 더 지운다. 로그 곡선은 밝을수록 코드값 노이즈가 작아지므로 sigma^2 = a + b*L (b >= 0) 같은 모델도 맞지 않는다.
+// 데이터가 거의 없는 점은 가장 가까운 점 값을 쓴다. 기준(1.0)은 블록 밝기 중앙값 위치.
 void fit_curve(const std::vector<float>& L, const std::vector<float>& tot, float curveOut[8]) {
   for (int i = 0; i < 8; ++i) curveOut[i] = 1.f;
   const int n = (int)L.size(); if (n < 4) return;
-  const int minN = std::max(3, n / 50);
-  float v[8]; bool ok[8];
-  for (int i = 0; i < 8; ++i) {
-    std::vector<std::pair<float, float>> s; float wsum = 0;   // (값, 가중치)
-    for (int k = 0; k < n; ++k) { float w = 1.f - std::fabs(L[k] - i / 7.f) * 7.f; if (w > 0.f && tot[k] > 0.f) { s.push_back({ tot[k], w }); wsum += w; } }
-    ok[i] = (int)s.size() >= minN; if (!ok[i]) continue;
-    std::sort(s.begin(), s.end()); float acc = 0; v[i] = s.back().first;
-    for (auto& e : s) { acc += e.second; if (acc >= 0.5f * wsum) { v[i] = e.first; break; } }   // 가중 중앙값
+  std::vector<float> pos; for (float t : tot) if (t > 0.f) pos.push_back(t);
+  if (pos.size() < 4) return;
+  std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end()); const double med = pos[pos.size() / 2];
+  double v[8], sup[8] = {}; for (double& q : v) q = med;
+  auto seg = [&](int k, int& i, double& f) { double t = std::min(1.f, std::max(0.f, L[k])) * 7.0; i = std::min(6, (int)t); f = t - i; };
+  for (int k = 0; k < n; ++k) if (tot[k] > 0.f) { int i; double f; seg(k, i, f); sup[i] += 1 - f; sup[i + 1] += f; }
+  for (int it = 0; it < 30; ++it) {
+    double A[8][9] = {};
+    for (int k = 0; k < n; ++k) { if (!(tot[k] > 0.f)) continue; int i; double f; seg(k, i, f);
+      const double m = std::max(1e-3 * med, v[i] * (1 - f) + v[i + 1] * f), r = std::fabs(tot[k] - m) / m, w = 1.0 / (m * m * std::max(0.02, r));
+      A[i][i] += w * (1 - f) * (1 - f); A[i][i + 1] += w * f * (1 - f); A[i + 1][i] += w * f * (1 - f); A[i + 1][i + 1] += w * f * f; A[i][8] += w * (1 - f) * tot[k]; A[i + 1][8] += w * f * tot[k]; }
+    const double lam = 0.02 * n / (med * med); for (int i = 0; i < 7; ++i) { A[i][i] += lam; A[i + 1][i + 1] += lam; A[i][i + 1] -= lam; A[i + 1][i] -= lam; }   // 이웃 점과의 차이를 약하게 억제 (데이터가 적은 점의 튀는 값 방지)
+    for (int c = 0; c < 8; ++c) for (int r = c + 1; r < 8; ++r) { const double q = A[r][c] / A[c][c]; for (int k = c; k < 9; ++k) A[r][k] -= q * A[c][k]; }   // 대칭 양정부호: 피벗 없이 소거
+    for (int c = 7; c >= 0; --c) { double b = A[c][8]; for (int k = c + 1; k < 8; ++k) b -= A[c][k] * v[k]; v[c] = std::max(0.02 * med, b / A[c][c]); }
   }
-  int any = -1; for (int i = 0; i < 8; ++i) if (ok[i]) { any = i; break; } if (any < 0) return;
-  for (int i = 0; i < 8; ++i) if (!ok[i]) { int b = -1; for (int d = 1; d < 8 && b < 0; ++d) { if (i - d >= 0 && ok[i - d]) b = i - d; else if (i + d < 8 && ok[i + d]) b = i + d; } v[i] = v[b]; }
+  const double minN = std::max(1.5, n / 100.0); bool ok[8]; int any = -1; for (int i = 0; i < 8; ++i) { ok[i] = sup[i] >= minN; if (ok[i] && any < 0) any = i; } if (any < 0) return;
+  float vf[8]; for (int i = 0; i < 8; ++i) { int b = i; for (int d = 1; d < 8 && !ok[b]; ++d) { if (i - d >= 0 && ok[i - d]) b = i - d; else if (i + d < 8 && ok[i + d]) b = i + d; } vf[i] = (float)v[b]; }
   std::vector<float> ls = L; std::nth_element(ls.begin(), ls.begin() + ls.size() / 2, ls.end());
-  float ref = curve_at(v, ls[ls.size() / 2]); if (!(ref > 1e-12f)) return;
-  for (int i = 0; i < 8; ++i) curveOut[i] = std::min(3.f, std::max(0.15f, v[i] / ref));
+  float ref = curve_at(vf, ls[ls.size() / 2]); if (!(ref > 1e-12f)) return;
+  for (int i = 0; i < 8; ++i) curveOut[i] = std::min(3.f, std::max(0.15f, vf[i] / ref));
 }
 // 블록 목록에서 견고한 대역 sigma: 셀을 밝기 곡선으로 정규화해 모은 뒤 하위 백분위 / 합성 보정(2회: 보정된 스펙트럼으로 다시 보정)
 void robust_sigmas(const std::vector<std::vector<float>> (&cells)[3][kBands], const std::vector<float>& meanL, const float cv[8], const float cvC[8], float out[3][kBands]) {

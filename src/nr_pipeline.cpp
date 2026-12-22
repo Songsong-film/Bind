@@ -346,8 +346,48 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         }
       }
     }
+    // 부드러운 소수점 모션(k_flow): 블록 벡터를 최소제곱으로 다듬고, 질감이 노이즈보다 약해 0 으로 나온 블록도 넓은 영역의 움직임으로 채운다. 가까운 프레임부터 구해 먼 프레임의 시작값으로 쓴다
+    const int oFL = oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5 + bw * bh, oFLA = oFL + nNb * bw * bh * 4, oFLB = oFLA + bw * bh * 4, oFLE = oFLB + bw * bh * 4, oFLF = oFLE + bw * bh * 6, oFLEnd = oFLF + bw * bh * 6;
+    const bool sub = P.subpel > 0 && fb && tg && useME && oFLEnd <= oD + 3 * px;
+    auto pic = [&](KArgs& a) { a.i[I_FX1] = cen.x1 - ex0; a.i[I_FY1] = cen.y1 - ey0; a.i[I_FX2] = cen.x2 - ex0; a.i[I_FY2] = cen.y2 - ey0; };   // 영상 영역: 바깥(가장자리 화소 반복)은 측정에 쓰지 않는다
+    if (sub) {
+      int prev[2] = { 0, 0 };                                  // 양쪽에서 방금 구한 (가장 먼) 프레임
+      for (int dt = 1; dt <= kMaxR; ++dt) for (int n = 1; n < nU; ++n) {
+        const int d = frIdx[n] - J.centerIdx, side = d > 0; if (std::abs(d) != dt || ((farMask >> (n - 1)) & 1)) continue;
+        KArgs a = base(0); pic(a); a.i[I_BW] = bw; a.i[I_BH] = bh; a.i[I_DSW] = dsw; a.i[I_DSH] = dsh; a.f[F_FLLAM] = P.flLam; a.i[I_MVP] = oMVP + (n - 1) * bw * bh * 2;
+        const float ivG = 0.5f * inv[0] / std::max(1e-4f, 0.5f * K.tgD0); int cur = oFLA, nxt = oFLB;
+        { KArgs i0 = a; i0.i[I_FIRST] = 2; i0.i[I_C] = cur; if (prev[side]) { i0.i[I_NB] = oFL + (prev[side] - 1) * bw * bh * 4; i0.f[F_MPS] = (float)dt / std::abs(frIdx[prev[side]] - J.centerIdx); }   // F_MPS 와 F_FLLAM 은 같은 칸이라 따로 복사
+          be.launch(K_FLOW, bw, bh, i0, arena, arena, arena, arena); }
+        auto eq = [&](int scale, int field, int out) {
+          KArgs e = a; e.i[I_FIRST] = 0; e.i[I_OX] = scale; e.i[I_A] = scale > 1 ? oDS : oGd; e.i[I_B] = scale > 1 ? oDS + n * dsPx : oGd + n * px; e.i[I_M] = field; e.i[I_C] = out;
+          e.f[F_FLIV] = scale > 1 ? P.flIvC * inv[0] : ivG; be.launch(K_FLOW, bw, bh, e, arena, arena, arena, arena); };
+        for (int it = 0; it < P.flCoarse + P.subpel; ++it) {
+          const bool c = it < P.flCoarse; eq(c ? 4 : 1, cur, oFLE);
+          KArgs s = a; s.i[I_FIRST] = 1; s.i[I_A] = oFLE; s.i[I_M] = cur; s.i[I_C] = nxt; s.i[I_RAD] = c ? P.flPool : 1; s.f[F_FLSTEP] = c ? 2.f : 1.f; be.launch(K_FLOW, bw, bh, s, arena, arena, arena, arena); std::swap(cur, nxt);
+        }
+        KArgs z = a; z.i[I_FIRST] = 2; z.i[I_NB] = 0; z.i[I_C] = nxt; be.launch(K_FLOW, bw, bh, z, arena, arena, arena, arena);
+        eq(1, nxt, oFLE); eq(1, cur, oFLF);
+        KArgs f = a; f.i[I_FIRST] = 3; f.i[I_A] = oFLE; f.i[I_B] = oFLF; f.i[I_M] = cur; f.i[I_C] = oFL + (n - 1) * bw * bh * 4; f.i[I_RAD] = P.flRad; f.f[F_FLSIG] = P.flSig; be.launch(K_FLOW, bw, bh, f, arena, arena, arena, arena);
+        prev[side] = n;
+      }
+    }
+    const int oLT = oFL + nNb * bw * bh * 4, oLTS = oLT + nNb * bw * bh * 4;   // 조명 변화 보정: 이웃마다 블록당 4값, 그 뒤 임시 평면 둘 (oD 의 남은 자리)
+    const bool lt = P.light > 0.f && nNb > 0 && oLTS + 2 * bw * bh * 4 <= oD + 3 * px;
+    if (lt) for (int n = 1; n < nU; ++n) {
+      KArgs a = base(0); pic(a); a.i[I_BW] = bw; a.i[I_BH] = bh; a.f[F_INV] = inv[0];
+      a.i[I_FIRST] = 0; a.i[I_A] = cenOff; a.i[I_B] = oFr + 3 * n * px; a.i[I_MVP] = fb && !((farMask >> (n - 1)) & 1) ? oMVP + (n - 1) * bw * bh * 2 : 0; a.i[I_C] = oLTS; be.launch(K_LIGHT, bw, bh, a, arena, arena, arena, arena);
+      a.i[I_FIRST] = 1; a.i[I_A] = oLTS; a.i[I_C] = oLTS + bw * bh * 4; be.launch(K_LIGHT, bw, bh, a, arena, arena, arena, arena);
+      a.i[I_FIRST] = 2; a.i[I_A] = oLTS + bw * bh * 4; a.i[I_C] = oLT + (n - 1) * bw * bh * 4; be.launch(K_LIGHT, bw, bh, a, arena, arena, arena, arena);
+    }
+    if (lt) {
+      KArgs a = base(0); a.i[I_BW] = bw; a.i[I_BH] = bh; a.i[I_FIRST] = 3; a.i[I_NN] = nNb; a.i[I_C] = oLT;
+      for (int c = 0; c < 3; ++c) a.f[F_LTT + c] = (c == 0 ? P.light : P.lightC) * 1.41421356f * P.sigma[c][kBands - 1];
+      for (int n = 1; n < nU; ++n) a.f[F_LTDT + n - 1] = (float)(frIdx[n] - J.centerIdx);
+      be.launch(K_LIGHT, bw, bh, a, arena, arena, arena, arena);
+    }
     {
       KArgs a = base(0); a.i[I_A] = cenOff; a.i[I_NB] = oFr + 3 * px; a.i[I_NN] = nNb; a.i[I_C] = oT; a.i[I_G] = oG; a.i[I_M] = oM; a.i[I_SEARCH] = P.searchR;
+      a.i[I_LT] = lt ? oLT : 0; a.i[I_FL] = sub ? oFL : 0; a.f[F_FLMIN] = P.flMin;
       a.i[I_ME] = useME ? 1 : 0; a.i[I_MVF] = oMVF; a.i[I_BW] = bw; a.i[I_BH] = bh; a.i[I_TFAR] = farMask;
       if (farMask) {                                            // 먼 프레임: 같은 쪽에서 가장 먼 가까운 프레임을 기준으로, 그 프레임이 쓴 오프셋을 간격 비율로 늘린다
         for (int q = 0; q < 12; ++q) a.i[I_TFARP + q] = 0;
