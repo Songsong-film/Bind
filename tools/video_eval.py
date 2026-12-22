@@ -102,6 +102,7 @@ def main():
     ap.add_argument('--cli', default='bind_cli'); ap.add_argument('--timeline', choices=['unique', 'raw'], default='unique'); ap.add_argument('--k', type=int, default=3)
     ap.add_argument('--profile', default='auto-t'); ap.add_argument('--no-auto-tune', action='store_true'); ap.add_argument('--png-dir'); ap.add_argument('--csv')
     ap.add_argument('--time-order', action='store_true', help='프레임을 시간 순서로 넘긴다(센터가 가운데, 플러그인과 같음). 기본은 이전 방식(센터가 마지막) - 이전 기록과 비교할 때')
+    ap.add_argument('--light-fix', type=float, default=0.0, help='홀드아웃 프레임과 센터의 완만한 밝기 차이(이 sigma 의 가우시안 저역)를 홀드아웃에서 뺀다. 조명이 변하는 클립(무대 조명)에서는 홀드아웃 자체의 밝기가 센터와 달라, 이웃 쪽으로 밝기가 밀린 결과가 유리하게 나온다')
     a = ap.parse_args()
     gid, members = load_groups(a.dir); rows = []
     hdr = '%-6s %4s %5s | %7s %7s %6s | %5s %5s %5s | %5s | %s' % ('crop', 'ctr', 'nfr', 'mse_in', 'mse_out', 'dB', 'keep1', 'keep2', 'keep3', 'ratio', 'auto')
@@ -114,6 +115,9 @@ def main():
                 paths = [os.path.join(a.dir, crop, 'f%04d.rimg' % i) for i in order]; out = os.path.join(td, 'o.rimg')
                 info = run_cli(a.cli, paths, order.index(c), out, ['gamma=0'] + a.settings, a.profile, not a.no_auto_tune); o = read_rimg(out)
             xt, xr = rd(a.dir, crop, c), rd(a.dir, crop, r); yt = luma(xt); warp, mask, _ = align(yt, luma(xr), xr); yr = luma(warp); yo = luma(o)
+            if a.light_fix > 0:
+                mf = mask.astype(np.float32); lp = lambda z: cv2.GaussianBlur((z * mf).astype(np.float32), (0, 0), a.light_fix) / np.maximum(cv2.GaussianBlur(mf, (0, 0), a.light_fix), 1e-3)
+                yr = yr + lp(yt - yr)
             e_in = float(np.mean((yt - yr)[mask] ** 2)); e_out = float(np.mean((yo - yr)[mask] ** 2))
             sy = float(np.sqrt(np.sum(np.square(info.get('sig', [0])))))
             bi, bo, br = bands(yt), bands(yo), bands(yr); keep = []

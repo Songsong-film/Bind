@@ -63,6 +63,7 @@ def main():
     ap.add_argument('--ideal', action='store_true', help='bind_cli 대신 창(센터±K)의 이동 보정 평균을 출력으로 쓴다: 정지 장면에서 시간 필터가 낼 수 있는 이론상 한계(참고값)')
     ap.add_argument('--pan', help='vx,vy: 장면을 프레임마다 (vx,vy) 화소씩 움직인 것으로 바꾼다. 정답(GT)을 옮긴 장면 + 원본 프레임의 실제 노이즈(센서 고정)를 합성해, 실제 노이즈로 움직임 처리를 평가한다'); ap.add_argument('--png-dir'); ap.add_argument('--shifts-json')
     ap.add_argument('--obj', help='vx,vy[,gain[,size]]: 크롭 가운데의 정사각형 물체(정답을 180도 돌려 gain 배 밝기, 기본 0.8, 한 변 128)가 프레임마다 (vx,vy) 움직인다. 배경은 정지(또는 --pan). 가림/드러남 처리(고스팅)를 실제 노이즈로 평가하고, 가려지거나 드러나는 화소만의 오차 이득(occ dB)을 따로 낸다')
+    ap.add_argument('--light', type=float, default=0.0, help='조명 변화 합성: 센터에서 멀어질수록 프레임마다 밝기가 (이 값) x 완만한 무늬(크롭 안에서 0.3~1)만큼 달라진다(정답은 센터 밝기). 예 0.004 = 프레임당 코드값 0.4%%')
     a = ap.parse_args()
     idx = list(range(a.s0, a.s1 + 1)); sc = a.shift_crop or [c for c in ('glass', 'cable', 'text') if os.path.isdir(os.path.join(a.dir, c))]
     if a.shifts_json and os.path.exists(a.shifts_json): sh = np.array(json.load(open(a.shifts_json)))
@@ -82,7 +83,7 @@ def main():
             gt = acc / len(gtf); xt = rd(a.dir, crop, c)
             with tempfile.TemporaryDirectory() as td:
                 paths = [os.path.join(a.dir, crop, 'f%04d.rimg' % i) for i in win]; out = os.path.join(td, 'o.rimg')
-                if a.pan or a.obj:
+                if a.pan or a.obj or a.light:
                     vx, vy = [float(t) for t in a.pan.split(',')] if a.pan else (0.0, 0.0); paths = []; gt0 = gt
                     if a.obj:
                         ov = [float(t) for t in a.obj.split(',')]; ox, oy = ov[0], ov[1]; og = ov[2] if len(ov) > 2 else 0.8; osz = int(ov[3]) if len(ov) > 3 else 128
@@ -95,6 +96,8 @@ def main():
                     for i in win:
                         nz = shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) - gt0                      # 이 프레임의 실제 노이즈(센터 좌표계)
                         fr = (comp(i - c)[0] if a.obj else shift_img(gt0, (i - c) * vx, (i - c) * vy)) + nz
+                        if a.light:
+                            hh, ww = fr.shape[:2]; yy, xx = np.mgrid[0:hh, 0:ww].astype(np.float32); fr = fr + ((i - c) * a.light * (0.65 + 0.35 * np.sin(xx / 60.0 + 0.7) * np.cos(yy / 80.0)))[..., None] * np.float32([1.0, 0.9, 0.75])
                         p = os.path.join(td, 'p%d.rimg' % i); write_rimg(p, np.clip(fr, 0, 1).astype(np.float32)); paths.append(p)
                     xt = read_rimg(paths[K])
                 if a.ideal: info = {'auto': 'ideal'}; o = sum(shift_img(rd(a.dir, crop, i), dc[0] - sh[i - a.s0][0], dc[1] - sh[i - a.s0][1]) for i in win) / len(win)

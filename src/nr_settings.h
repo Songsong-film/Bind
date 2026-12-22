@@ -11,6 +11,8 @@ namespace nr {
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          tFar(0..12) 센터와 간격이 이보다 큰 "먼 프레임"은 모션 추정 없이, 움직임이 없는 곳에서만 평균 (0 = 모든 프레임 모션 추정). tFarS tFarR: 먼 프레임 조건
 //          tFrameW(0..2) 프레임별 노이즈 수준 가중의 지수 (1 = 역분산, 0 = 끔)
+//          subpel(0..4) 부드러운 소수점 모션의 반복 횟수 (0 = 끔), flCoarse flPool flRad flLam flIvC flSig flMin: 그 세부 값 (nr_types.h)
+//          light(σ 배수) 이웃 프레임과의 완만한 밝기 차이(조명 변화) 보정의 문턱, 0 = 끔. lightC: 색차 문턱
 //          mvDt(0..6) 빠른 패닝: 먼 이웃 프레임의 모션 탐색 범위를 프레임 간격에 비례해 넓힌다 (최대 배수, 0/1 = 끔)
 //          deblock(0/1) 압축 블록 격자 디블로킹(색차), dbKY dbKC
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
@@ -73,6 +75,12 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 기본 벡터로 쓴다(정지 장면의 0 벡터 자리). 노이즈만 있는 평탄부는 블록 SAD 로 벡터를 못 정해 패닝에서도 0 벡터로 평균하며 저주파가 번졌다. 일치하는 벡터가 없으면 0 이라 정지 장면은 그대로.
   P.mvDt = (int)kv_d(kv, "mvDt", 3);
   P.tFrameW = (float)kv_d(kv, "tFrameW", 1.0);
+  // 카메라가 움직이면 표면마다 소수점 단위로 다르게 이동한다. 정수 벡터(노이즈보다 약한 질감에서는 0 벡터)로 평균하면 그 질감이 번져 사라진다
+  P.subpel = std::max(0, std::min(4, (int)kv_d(kv, "subpel", 2))); P.flCoarse = std::max(0, std::min(16, (int)kv_d(kv, "flCoarse", 5)));
+  P.flPool = std::max(1, (int)kv_d(kv, "flPool", 2)); P.flRad = std::max(1, (int)kv_d(kv, "flRad", 3));
+  P.flLam = (float)kv_d(kv, "flLam", 0.1); P.flIvC = (float)kv_d(kv, "flIvC", 3.0); P.flSig = (float)kv_d(kv, "flSig", 0.05); P.flMin = (float)kv_d(kv, "flMin", 0.06);
+  // 조명 변화: 색차는 저주파 노이즈가 커서 문턱을 더 높게 둔다
+  P.light = (float)kv_d(kv, "light", 3.0); P.lightC = (float)kv_d(kv, "lightC", 5.0);
   // 타일 지배 모션(패닝): 평탄 블록은 주변에 일치 벡터가 없어 0 벡터로 평균했다(패닝에서 번짐/평균 실패). 질감 부분이 정하는 영상 전체의 움직임을
   // 그 자리의 기본 벡터로 쓴다. 고정 촬영에서 움직이는 물체 하나는 배경의 약한 질감이 0 을 선호해 걸러진다(mvGlobZ)
   P.mvGlob = (float)kv_d(kv, "mvGlob", 0.97); P.mvGlobZ = (float)kv_d(kv, "mvGlobZ", 4.0);

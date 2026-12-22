@@ -116,6 +116,19 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_TFARREF (I_DST + 2) /* k_temporal: 2 ints (44, 45): slots of the reference near frames before / after the centre, -1 = none */
 #define F_TFARR F_DCONS /* k_temporal: a far frame is used where its 1/4-res 3x3 distance along the extrapolated offset is below this x that of its reference near frame */
 #define F_TFARS F_DAMT /* k_temporal: > 0 = far frames only on static pixels: moving fraction of the reference frame pair (info +7) at most this, reference offset zero, no agreed block motion within 2 blocks */
+#define I_LT I_STAT     /* k_temporal: light-change offset fields (k_light), n*BW*BH*4 floats, 0 = none */
+#define F_LTT F_T0      /* k_light: offsets below this are noise (3) */
+#define F_LTDT F_DCTS   /* k_light: frame distance of each neighbour (24) */
+#define I_FL I_ROWS     /* k_temporal: smooth sub-pixel flow fields (k_flow), n*BW*BH*4 floats, 0 = none */
+#define I_FX1 I_GX0     /* k_flow, k_light (I_FIRST = 0): picture bounds in tile pixels */
+#define I_FY1 I_GY0
+#define I_FX2 I_STEP
+#define I_FY2 I_ROWS
+#define F_FLMIN F_SCMAX /* k_temporal: flows this close to a whole pixel are used as such */
+#define F_FLIV F_INV    /* k_flow (I_FIRST = 0): 1 / plane noise variance of a frame difference */
+#define F_FLLAM F_AMOUNT /* k_flow (I_FIRST = 1): pull towards the neighbours' flow. Shares its slot with F_MPS (I_FIRST = 2) */
+#define F_FLSTEP F_TGD0 /* k_flow (I_FIRST = 1): largest change per round (px) */
+#define F_FLSIG F_TD0   /* k_flow (I_FIRST = 3): least significant error reduction, in noise variances */
 #define F_MVGZ F_LF    /* k_mvpred (I_FIRST = 7): clearly-preferring blocks must outnumber zero-preferring ones this many times */
 #define F_MVGSH F_DTHR /* k_mvpred (I_FIRST = 4): a dominant motion is valid when its luma difference variance is below this x that of zero */
 #define NR_MVG_NC 64    /* k_mvpred dominant tile motion: most candidates */
@@ -163,5 +176,5 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_AIAMT F_AMOUNT  /* strength of the correction 0..1 */
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_AI, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_AI, K_LIGHT, K_FLOW, K_COUNT };
 #endif
