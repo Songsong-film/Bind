@@ -187,7 +187,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const int coreW = tp.coreW, coreH = tp.coreH; const size_t extPx = tp.extPx;
   if (J.planOut) {
     TilePlanInfo& o = *J.planOut; o = TilePlanInfo(); o.nFrames = nU; o.planes = planes; o.halo = Hh; o.coreW = coreW; o.coreH = coreH;
-    o.tilesX = (rw + coreW - 1) / coreW; o.tilesY = (rh + coreH - 1) / coreH; o.arenaBytes = (offStat + statFloats) * sizeof(float); o.budgetBytes = budget; o.allocAttempts = attempts;
+    o.tilesX = (rw + coreW - 1) / coreW; o.tilesY = (rh + coreH - 1) / coreH; o.arenaBytes = (offStat + statFloats + aiFloats) * sizeof(float); o.budgetBytes = budget; o.allocAttempts = attempts;
     double px = 0; for (int y0 = 0; y0 < rh; y0 += coreH) for (int x0 = 0; x0 < rw; x0 += coreW) px += (double)(std::min(coreW, rw - x0) + 2 * Hh) * (std::min(coreH, rh - y0) + 2 * Hh);
     o.overlap = px / ((double)rw * rh);   // 가장자리 타일도 이미지 밖 헤일로까지 계산하므로(경계 복제) 같은 식으로 센다
   }
