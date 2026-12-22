@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     std::printf("SIGMA15 %s\n", floats_to_str(&sg[0][0], 15).c_str());   // Y[5] Cb[5] Cr[5] (비율). nr_bench 의 NR_BENCH_SIGMA 에 그대로 쓸 수 있다
     std::printf("PROFILE blocks=%zu sigmaY_bands%%=%.3f,%.3f,%.3f,%.3f,%.3f curve=%s curveC=%s%s\n", used.size() / 2, sg[0][0] * 100, sg[0][1] * 100, sg[0][2] * 100, sg[0][3] * 100, sg[0][4] * 100, floats_to_str(cv, 8).c_str(), floats_to_str(pinfo.curveC, 8).c_str(), pinfo.temporal ? " temporal=1" : "");
   } else if (profile != "none") { KV p = read_kv(profile); for (auto& e : p) kv[e.first] = e.second; }
-  if (!saveProfile.empty()) { KV p; for (const char* k : { "hasProfile", "sigma", "curve", "curveC" }) if (kv.count(k)) p[k] = kv[k]; write_kv(saveProfile, p); }
+  if (!saveProfile.empty()) { KV p; for (const char* k : { "hasProfile", "profTemporal", "sigma", "curve", "curveC" }) if (kv.count(k)) p[k] = kv[k]; write_kv(saveProfile, p); }
   RenderJob J; params_from_settings(kv, J.P); J.nFrames = (int)framePaths.size(); J.centerIdx = ci; J.tileBytes = (size_t)(kv.count("tileMB") ? std::max(64.0, kv_d(kv, "tileMB", 1536)) : 1536.0) << 20;   // tileMB: 플러그인의 Tile Memory 와 같은 값
   TilePlanInfo plan; J.planOut = &plan;
   for (int i = 0; i < J.nFrames; ++i) J.frames[i] = ImgRef{ imgs[i].data(), W * 16, 0, 0, W, H };
