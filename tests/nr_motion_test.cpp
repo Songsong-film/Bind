@@ -3,6 +3,7 @@
 //  2) 정지 장면: 소수점 모션과 조명 보정을 켜도 끈 것과 결과가 거의 같아야 한다.
 //  3) 조명 변화: 프레임마다 완만한 밝기 변화가 있는 정지 장면의 오차가 보정을 끈 것보다 작아야 한다.
 //  4) 곡선: 밝을수록 노이즈가 줄고 화면 대부분이 좁은 밝기에 몰린 영상(로그 촬영)에서 잰 곡선이 실제 비율과 맞아야 한다.
+//  5) 맞출 수 없는 움직임: 프레임마다 내용이 달라지는(빠르게 움직이며 모양이 변하는 손) 노이즈보다 약한 무늬가 이웃 프레임과 섞여 지워지지 않아야 한다(nr_distWide).
 //  기준값(괄호 안은 기능을 껐을 때): 1) keep 0.894 (0.573), 17.7 dB (15.0)  3) 17.3 dB (12.2)  4) 비율 0.590, 실제 0.596 (이전 방식은 평평하게 나온다)
 //  사용: nr_motion_test   (실패하면 종료 코드 1)
 #include "../src/nr_api.h"
@@ -21,8 +22,8 @@ static const float SD = 0.03f, BASE = 0.3f; static const float AMP = 0.25f;   //
 // 매끄러운 무작위 질감: 여러 방향·파장(5~14 화소) 사인파의 합, 표준편차 1. 소수점 위치에서도 정확한 값을 얻는다
 struct Texture {
   float kx[48], ky[48], ph[48];
-  explicit Texture(unsigned seed) { std::mt19937 g(seed); std::uniform_real_distribution<float> u(0.f, 1.f);
-    for (int i = 0; i < 48; ++i) { const float th = 3.14159265f * u(g), k = 2.f * 3.14159265f / (5.f + 9.f * u(g)); kx[i] = k * std::cos(th); ky[i] = k * std::sin(th); ph[i] = 6.2831853f * u(g); } }
+  explicit Texture(unsigned seed, float lo = 5.f, float span = 9.f) { std::mt19937 g(seed); std::uniform_real_distribution<float> u(0.f, 1.f);
+    for (int i = 0; i < 48; ++i) { const float th = 3.14159265f * u(g), k = 2.f * 3.14159265f / (lo + span * u(g)); kx[i] = k * std::cos(th); ky[i] = k * std::sin(th); ph[i] = 6.2831853f * u(g); } }
   float at(float x, float y) const { float s = 0; for (int i = 0; i < 48; ++i) s += std::sin(kx[i] * x + ky[i] * y + ph[i]); return s / std::sqrt(24.f); }
 };
 typedef std::vector<float> Img;
@@ -65,6 +66,12 @@ int main() {
   if (!run(0.f, 0.f, 0.01f, AMP * SD, 300, r)) return 1;
   std::printf("light change: gain %.2f dB (off %.2f), keep %.3f (off %.3f)\n", r[0], r[1], r[2], r[3]);
   check(r[0] > r[1] + 3.0, "a smooth light change is compensated");
+  {
+    std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { const Texture tx(50 + t, 16.f, 24.f); Img f = make([&](int x, int y) { return BASE + 0.7f * SD * tx.at((float)x, (float)y); }); if (t == 0) clean = f; noise(f, 400 + t + K, flatSd); fr.push_back(f); }
+    KV nw = kv; nw["twW"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nw, o2)) return 1;
+    std::printf("untrackable motion: keep %.3f (off %.3f), gain %.2f dB (off %.2f)\n", keep(o1, clean), keep(o2, clean), 10 * std::log10(SD * SD / mse(o1, clean)), 10 * std::log10(SD * SD / mse(o2, clean)));
+    check(keep(o1, clean) > keep(o2, clean) + 0.15 && mse(o1, clean) < mse(o2, clean), "faint patterns that do not line up are not averaged away");
+  }
   W = 2048; H = 1152;   // 곡선은 128x128 블록 단위로 재므로 넓은 화면이 필요하다
   // 곡선: 화면의 3/4 는 밝기 0.16~0.24, 나머지는 0.24~0.42. 실제 노이즈는 밝기 0.1 에서 0.03, 0.45 에서 0.01 로 선형 감소
   const auto sdOf = [](float L) { return 0.03f - 0.02f * std::min(1.f, std::max(0.f, (L - 0.1f) / 0.35f)); };

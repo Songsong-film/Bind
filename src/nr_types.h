@@ -47,6 +47,7 @@ struct Params {
   float tScMax;                  // 프레임 쌍별로 잰 패치 거리 배율(실제/모델)의 상한. 0 = 재지 않음
   float mvSkip;                  // > 0: 블록 모션 벡터가 0 이 아닌 곳은 원본 패치 거리가 노이즈 수준이어도 오프셋 탐색을 한다 (완만한 그라디언트가 움직인 경우)
   float tFarS;                   // > 0: 먼 프레임은 정지 화소에서만 (기준 프레임 쌍의 움직임 비율 <= tFarS, 기준 프레임 오프셋 0, 주변 2블록에 일치 모션 없음). 0 = 오프셋을 늘려 움직임도 따라간다
+  float twOfs, twW;              // 넓은 영역(12x12 px) 일치 검사: 허용 거리(순수 노이즈 평균 + twOfs x 표준편차), 가중치가 줄어드는 폭(표준편차 배수). twW <= 0 = 끔
   float tFarR;                   // 먼 프레임 저주파 검사 배율 (1/4 해상도 3x3 거리 <= tFarR x 가장 가까운 프레임의 거리). 음수 = 가까운 프레임 정지 조건도 요구
   float mvGlob, mvGlobZ;         // 타일 지배 모션(패닝): 영상 전체 루마 차이 분산이 0 벡터의 mvGlob 배 미만인 (0 아닌) 후보이고, 그 벡터를 확실히 선호하는 블록이 0 을 선호하는 블록의 mvGlobZ 배 이상이면, 주변에 일치 벡터가 없는 블록의 기본 벡터로 쓴다. mvGlob 0 = 끔
   int tFar;                      // 먼 프레임 기준 간격: 센터와 간격이 이보다 크면 모션 추정 없이 정지 내용만 평균 (0 = 모든 프레임 모션 추정)
@@ -72,6 +73,7 @@ struct NoiseCalib {
   float gD0[8], gSD;             // NLM 가이드(흐린 루마) 차이의 제곱: 링별 평균, 표준편차
   float tQ, tgQ;                 // 위 두 거리(원본 패치/가이드 패치)의 25% 분위수 (순수 노이즈). 실제 프레임 간 거리의 25% 분위수와 비교해 노이즈 모델의 어긋남을 잰다
   float tgD0, tgSD;              // 시간 필터 가이드 패치(3x3, 한 번 흐린 루마) 거리의 평균/표준편차 (순수 노이즈)
+  float twD0, twSD;              // 시간 필터 넓은 영역 검사(nr_distWide, 가이드 평면) 거리의 평균/표준편차 (순수 노이즈)
   float dctS[3][36];             // 8x8 DCT 계수별 노이즈 표준편차 (채널별, (u,v)=(v,u) 대칭 36개: NR_DCT_TRI). 프로파일 스펙트럼으로 합성한 노이즈에서 잰다
 };
 NoiseCalib calibrate_noise(const Params& P);   // nr_pipeline.cpp (결과는 프로파일별로 캐시)
@@ -122,7 +124,8 @@ inline int mv_dt_cap(const Params& P) { return std::max(1, std::min(P.mvDt, P.ra
 inline int halo_for(const Params& P) {
   if (noise_view_only(P)) return NR_NVR + 2;
   int h = P.view >= 4 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
-  if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0); if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
+  if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0) + (P.tGuide && P.twW > 0.f ? 5 : 0);   // 넓은 영역 검사(nr_distWide)는 화소에서 6px 까지 읽는다
+    if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)

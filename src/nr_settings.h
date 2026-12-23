@@ -10,6 +10,7 @@ namespace nr {
 //          (고급/실험) tLevel(%) 시간 필터 허용 폭, sLevel(%) 공간 임계값, coarseC(%) 색차 거친 대역, guide(%) NLM 가이드, nlmSkip
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          tFar(0..12) 센터와 간격이 이보다 큰 "먼 프레임"은 모션 추정 없이, 움직임이 없는 곳에서만 평균 (0 = 모든 프레임 모션 추정). tFarS tFarR: 먼 프레임 조건
+//          twOfs twW 넓은 영역 일치 검사의 허용 거리와 폭 (노이즈 표준편차 배수), twW = 0: 끔
 //          tFrameW(0..2) 프레임별 노이즈 수준 가중의 지수 (1 = 역분산, 0 = 끔)
 //          subpel(0..4) 부드러운 소수점 모션의 반복 횟수 (0 = 끔), flCoarse flPool flRad flLam flIvC flSig flMin: 그 세부 값 (nr_types.h)
 //          light(σ 배수) 이웃 프레임과의 완만한 밝기 차이(조명 변화) 보정의 문턱, 0 = 끔. lightC: 색차 문턱
@@ -57,6 +58,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
   P.ai = kv_d(kv, "ai", 0) > 0.5 ? 1 : 0; P.aiAmt = std::min(1.f, std::max(0.f, (float)(kv_d(kv, "aiAmt", 100) / 100.0)));   // AI 보정 (기본 끔, 세기 100%)
+  if (P.aiAmt <= 0.f) P.ai = 0;   // 세기 0 은 끈 것과 같다: 계산을 생략하고, 타일 여유도 같게 해 결과가 비트까지 같다
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;
   float luma = (float)(kv_d(kv, "lumaNR", 0) / 100.0), chroma = (float)(kv_d(kv, "chromaNR", 0) / 100.0);
@@ -84,6 +86,8 @@ inline void params_from_settings(const KV& kv, Params& P) {
   // 타일 지배 모션(패닝): 평탄 블록은 주변에 일치 벡터가 없어 0 벡터로 평균했다(패닝에서 번짐/평균 실패). 질감 부분이 정하는 영상 전체의 움직임을
   // 그 자리의 기본 벡터로 쓴다. 고정 촬영에서 움직이는 물체 하나는 배경의 약한 질감이 0 을 선호해 걸러진다(mvGlobZ)
   P.mvGlob = (float)kv_d(kv, "mvGlob", 0.97); P.mvGlobZ = (float)kv_d(kv, "mvGlobZ", 4.0);
+  // 넓은 영역 일치 검사: 3x3 패치는 노이즈보다 약한 무늬(손금, 옷 주름)가 어긋난 것을 노이즈로 본다. 12x12 px 를 칸별로 평균해 한 번 더 비교하고 어긋난 프레임은 덜 섞는다
+  P.twOfs = (float)kv_d(kv, "twOfs", 6.0); P.twW = (float)kv_d(kv, "twW", 6.0);
   P.tFar = (int)kv_d(kv, "tFar", 4);
   P.tFarR = (float)kv_d(kv, "tFarR", 2.5);
   P.tFarS = (float)kv_d(kv, "tFarS", 0.1);

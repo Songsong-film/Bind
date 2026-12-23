@@ -60,6 +60,14 @@ static NoiseCalib compute_calib(const Params& P) {
     }
     double mu = s / n; K.tgD0 = (float)mu; K.tgSD = (float)std::sqrt(std::max(1e-12, s2 / n - mu * mu));
     std::sort(qs.begin(), qs.end()); K.tgQ = qs[qs.size() / 4];
+    double ws = 0, ws2 = 0;                                  // 넓은 영역 검사 (nr_distWide 와 같은 식)
+    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
+      float d[9], m = 0;
+      for (int c = 0; c < 9; ++c) { float v = 0; for (int q = 0; q < 4; ++q) { int i = wrap(y + 4 * (c / 3) - 5 + 2 * (q >> 1)) * S + wrap(x + 4 * (c % 3) - 5 + 2 * (q & 1)); v += gB[i] - gA[i]; } d[c] = 0.25f * v; m += d[c]; }
+      m /= 9.f; float e = 0; for (int c = 0; c < 9; ++c) { float t = d[c] - lf * m; e += t * t; }
+      const float D = e / 9.f * inv[0]; ws += D; ws2 += (double)D * D;
+    }
+    mu = ws / N; K.twD0 = (float)mu; K.twSD = (float)std::sqrt(std::max(1e-12, ws2 / N - mu * mu));
   }
   { // NLM: 같은 프레임 안 두 위치의 5x5 루마 패치 거리. 상관된 노이즈는 가까운 위치일수록 거리가 작다 -> 링별 평균
     double s[9] = {}, s2a = 0, sa = 0; int n[9] = {}; int na = 0;
@@ -407,7 +415,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       const float tau = 0.5f * (K.tSD / tsdW) * std::max(0.1f, P.tLevel);
       a.f[F_INVTAU] = 1.f / tau; a.f[F_TD0] = K.tD0 + P.tOfs * K.tSD; a.f[F_TSD] = K.tSD; a.f[F_TSKIP] = K.tD0 + 1.38f * K.tSD;
       a.f[F_LF] = P.localFlicker; a.f[F_AMOUNT] = P.tAmount; a.f[F_MVSKIP] = P.mvSkip; a.f[F_PEN] = 0.3f * (K.tSD / tsdW);
-      if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW; }
+      if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW;
+        a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
     if (dct) {                                                // DCT 위너의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
