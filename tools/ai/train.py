@@ -3,23 +3,29 @@
 평가 크롭에서 루마/색차 dB 를 낸다. 화면이 바뀌는 영역은 패치 단위 (입력-정답)/노이즈 비가 중앙값 3배 이상이면 뺀다.
 디테일 손실 벌점(--keepw): 정답의 미세 대역(1, 2) 신호 중 결과가 되살리지 못한 몫(sum bg^2 - sum bz*bg, MSE 단위)을 배치마다 더한다.
 MSE 만으로 학습하면 불확실한 미세 디테일을 줄여(위너 수축) keep 이 엔진보다 낮아진다. 움직이는 물체 표본(o*)에는 벌점을 주지 않는다(주면 물체 질감이 정답보다 날카로워짐).
-배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU, 메모리 약 7 GB). F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), 둘 다 gen_handheld.py:
+배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU, 메모리 약 7 GB). F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35),
+M = m12,m28,m42,m70,m98 (ALEXA MINI), 뒤의 셋은 gen_handheld.py. 3 부터는 모두 --lr 3e-4 --keepf 40 --keept 0.8:
   1) train.py --prof PROFILE --out mse.pt                                                        # MSE 만 (32채널 10층, 6000회), 후지
   2) train.py --prof PROFILE --init mse.pt --it 3000 --lr 3e-4 --keepw 5 --out det.pt            # 디테일 벌점, 후지
   3) train.py ... --init det.pt --it 4000 --lr 3e-4 --keepw 5  --keepf 40 --keept 0.8 --train F,Y   --cams 0.6,0.4       --val y56 --out g.pt
   4) train.py ... --init g.pt   --it 2000 --lr 3e-4 --keepw 20 --keepf 40 --keept 0.8 --train F,Y   --cams 0.6,0.4       --val y56 --out h.pt
   5) train.py ... --init h.pt   --it 2500 --lr 3e-4 --keepw 20 --keepf 40 --keept 0.8 --train F,Y,X --cams 0.5,0.25,0.25 --val y56 --out k.pt
-  6) export_weights.py k.pt src/nr_ai_weights.h --scale 0.7
+  6) train.py ... --init k.pt   --it 3000 --lr 3e-4 --keepw 20 --keepf 40 --keept 0.8 --train F,Y,X,M --cams 0.35,0.3,0.15,0.2 --val m56,y56 --out a.pt
+  7) train.py ... --init a.pt   --it 3000 (6 과 같음) --keepe 0.97 --train F,Y,X,M --cams 0.3,0.4,0.15,0.15 --out d.pt
+  8) train.py ... --init k.pt   --it 3000 (6 과 같음) --keepe 0.97 --gauge 0.6 --ljit 0.5 --train F,Y,X --cams 0.5,0.25,0.25 --out c.pt     # M 없이, 처음 보는 카메라에 강하게
+  9) export_weights.py c.pt,d.pt src/nr_ai_weights.h --scale 0.7     # 두 모델의 가중치 평균이 각각보다 낫다 (같은 k.pt 에서 갈라졌기 때문에 평균할 수 있다)
+--cams 의 순서는 카메라 글자의 이름순(f, m, x, y)이다.
 1, 2 는 이 스크립트의 이전 판(표본 한 카메라)으로 돌렸다. 3 부터는 이전 배포 가중치에서 이어서 학습했다."""
 import sys, os, glob, time, argparse, numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from ai_common import *
 ap = argparse.ArgumentParser(); ap.add_argument('--C', type=int, default=32); ap.add_argument('--L', type=int, default=10); ap.add_argument('--it', type=int, default=6000)
 ap.add_argument('--ps', type=int, default=64); ap.add_argument('--bs', type=int, default=24); ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--out', default='m.pt'); ap.add_argument('--prof', required=True); ap.add_argument('--ds', default='/tmp/ai/ds')
-ap.add_argument('--cams', default='', help='카메라 묶음(이름순)마다 뽑는 비율, 예: 0.5,0.5 (비우면 표본마다 같은 확률)'); ap.add_argument('--init', default=''); ap.add_argument('--keepw', type=float, default=0.0); ap.add_argument('--keepf', type=float, default=0.0, help='약한 질감 벌점 세기'); ap.add_argument('--keept', type=float, default=0.85, help='약한 질감 유지율 목표'); ap.add_argument('--faint', default='0.25,1'); ap.add_argument('--kb2', type=float, default=0.5)
+ap.add_argument('--cams', default='', help='카메라 묶음(이름순)마다 뽑는 비율, 예: 0.5,0.5 (비우면 표본마다 같은 확률)'); ap.add_argument('--init', default=''); ap.add_argument('--keepw', type=float, default=0.0); ap.add_argument('--keepf', type=float, default=0.0, help='약한 질감 벌점 세기'); ap.add_argument('--keept', type=float, default=0.85, help='약한 질감 유지율 목표'); ap.add_argument('--keepe', type=float, default=1.0, help='윤곽 유지율 목표. 1.0 이면 벌점의 배치 잡음이 한쪽으로만 밀어 유지율이 1 을 넘고(과한 선명화) 강한 무늬의 오차가 커진다'); ap.add_argument('--faint', default='0.25,1'); ap.add_argument('--kb2', type=float, default=0.5)
+ap.add_argument('--gauge', type=float, default=0.0, help='특징 흔들기: 프로파일 기준값(특징 0-2, 6-8)에 exp(U(-g, g)) 를 곱한다'); ap.add_argument('--ljit', type=float, default=0.0, help='밝기 특징에 U(-v, v) 를 더한다')
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.set_num_threads(4); torch.manual_seed(0); rng = np.random.default_rng(0)
 prof = read_prof(a.prof)
-def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yx' else 'f'   # 카메라 묶음: y* = 손으로 든 촬영(gen_handheld.py), x* = 또 다른 카메라, 나머지 = DSCF3615
+def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxm' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI (모두 gen_handheld.py), 나머지 = DSCF3615
 def load(n):
     # x, o, gt 는 RGB float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
     z = np.load(os.path.join(a.ds, '%s.npz' % n)); d = dict(x=z['x'], o=z['o'], g=z['gt'], n=float(z['n']))
@@ -61,10 +67,10 @@ def keep_pen(z, g, x, sm, sel, w8, tag=''):
     for j, w in enumerate((1.0, a.kb2)):
         bz, bg, bx = [q - _blur(q, 1 << j) for q in (zy, gy, xy)]; zy, gy, xy = zy - bz, gy - bg, xy - bx
         T.append((w, bx * bg * w8, bz * bg * w8))
-    if a.keepf <= 0: parts = [(a.keepw, 1.0, 1.0)]
+    if a.keepf <= 0: parts = [(a.keepw, a.keepe, 1.0)]
     else:
         b3 = gy - _blur(gy, 4); lo, hi = [float(v) for v in a.faint.split(',')]; r = _blur((g[sel, :1] - gy + b3) ** 2, 4) / s ** 2; e_ = (r >= hi * hi).float(); f = (r >= lo * lo).float() - e_   # 대역 1..3 의 국소 에너지
-        parts = [(a.keepw, 1.0, e_), (a.keepf, a.keept, f)]
+        parts = [(a.keepw, a.keepe, e_), (a.keepf, a.keept, f)]
     for q, (kw, tgt, mk) in enumerate(parts):
         for j, (w, e, c) in enumerate(T):
             u = KS.setdefault((tag, 'edge faint'.split()[q], j + 1), [0.0, 1e-20]); u[0] = 0.99 * u[0] + float((c.detach() * mk)[m].sum()); u[1] = 0.99 * u[1] + float((e * mk)[m].sum()); t = ((tgt * e - c) * mk)[m].sum() / (a.bs * e[m][0].numel()); p = p + kw * w * torch.relu(t)
@@ -79,7 +85,10 @@ def batch():
     for _ in range(a.bs):
         n = tr[rng.integers(len(tr))] if CP is None else (lambda L: L[rng.integers(len(L))])(CG[CK[rng.choice(len(CK), p=np.array(CP) / sum(CP))]])
         L = keep[n][int(rng.random() < 0.5)]; y, x = L[rng.integers(len(L))]; CM.append(None if n.startswith('o') else cam(n)); V.append(D[n]['w'])
-        for q, v in zip(P, cut(D[n], y, x, ps, ps)): q.append(v)
+        C = list(cut(D[n], y, x, ps, ps))
+        if a.gauge > 0 or a.ljit > 0:   # 같은 노이즈라도 기준값(곡선이 1 인 밝기)은 카메라마다 다르다. 처음 보는 카메라에서 특징이 학습 범위를 벗어나지 않게 흔든다
+            C[0] = C[0].copy(); C[0][..., [0, 1, 2, 6, 7, 8]] *= np.float32(np.exp(rng.uniform(-a.gauge, a.gauge))); C[0][..., 9] += np.float32(rng.uniform(-a.ljit, a.ljit))
+        for q, v in zip(P, C): q.append(v)
     P = [torch.from_numpy(np.stack(q).astype(np.float32)).permute(0, 3, 1, 2) for q in P]
     for k in (3, 2):
         if rng.random() < 0.5: P = [z.flip(k) for z in P]
