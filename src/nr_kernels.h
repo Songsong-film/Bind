@@ -507,6 +507,22 @@ NR_FN float nr_distYSub(GP const float* cen, GP const float* nb, int w, int h, i
   m *= (1.0f / 9.0f); float s = 0.0f; for (int q = 0; q < 9; ++q) { float e = d[q] - lf * m; s += e * e; }
   return s * (1.0f / 9.0f) * inv0;
 }
+/* Wide check of an offset: mean squared difference of 3x3 cells (2x2 samples, 2 px apart; 12x12 px in all) of the guide planes. Averaging over a cell lowers the noise, so
+   a pattern no stronger than the noise (palm lines, folds) that does not line up shows here although the 3x3 patch takes it for noise. */
+NR_FN float nr_distWide(GP const float* cen, GP const float* nb, int w, int h, int x, int y, float ox, float oy, float fo0, float inv0, float lf) {
+  float d[9], m = 0.0f, s = 0.0f; int ix = (int)floorf(ox + 0.5f), iy = (int)floorf(oy + 0.5f), whole = fabsf(ox - (float)ix) + fabsf(oy - (float)iy) < 1e-3f;
+  for (int c = 0; c < 9; ++c) {
+    int cx = x + 4 * (c % 3) - 5, cy = y + 4 * (c / 3) - 5; float v = 0.0f;
+    for (int q = 0; q < 4; ++q) {
+      int u = cx + 2 * (q & 1), t = cy + 2 * (q >> 1);
+      v += (whole ? nr_at(nb, w, h, u + ix, t + iy) : nr_bil(nb, w, h, (float)u + ox, (float)t + oy)) - nr_at(cen, w, h, u, t);
+    }
+    d[c] = 0.25f * v + fo0; m += d[c];
+  }
+  m *= (1.0f / 9.0f);
+  for (int c = 0; c < 9; ++c) { float e = d[c] - lf * m; s += e * e; }
+  return s * (1.0f / 9.0f) * inv0;
+}
 NR_FN float nr_distFull(GP const float* cen, GP const float* nb, int px, int w, int h, int x, int y, int ox, int oy,
                         float fo0, float fo1, float fo2, float inv0, float inv1, float inv2, float lf, PV float* e4) {
   float d[9][3]; float m[3]; m[0] = 0.0f; m[1] = 0.0f; m[2] = 0.0f; int i = 0;
@@ -832,7 +848,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
         } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; ux = bx; uy = by; }
       }
     }
-    float vr = 1.0f;
+    float vr = 1.0f, sx = (float)ux, sy = (float)uy;      /* sx, sy: offset of the averaged samples, sub-pixel */
     if (a.i[I_FL] > 0 && !isFar) {                        /* sub-pixel flow of the block (k_flow), where it agrees with the whole-pixel offset */
       GP const float* fl = arena + a.i[I_FL] + n * bw * bh * 4;
       float qx = ((float)x + 0.5f) * 0.0625f - 0.5f, qy = ((float)y + 0.5f) * 0.0625f - 0.5f; int lx = (int)floorf(qx), ly = (int)floorf(qy); float tx = qx - (float)lx, ty = qy - (float)ly;
@@ -846,11 +862,12 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
       if (fabsf(gx - (float)ux) <= 1.0f && fabsf(gy - (float)uy) <= 1.0f && fmaxf(fabsf(rx), fabsf(ry)) > a.f[F_FLMIN]) {
         float e3[3], v3; float D3 = nr_distSub(cen, nbn, px, w, h, x, y, gx, gy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e3, &v3);
         if (useG) DG = nr_distYSub(gcen, gnb, w, h, x, y, gx, gy, fo0, ginv0, lf);
-        D = D3; e[0] = e3[0]; e[1] = e3[1]; e[2] = e3[2]; vr = v3;
+        D = D3; e[0] = e3[0]; e[1] = e3[1]; e[2] = e3[2]; vr = v3; sx = gx; sy = gy;
       }
     }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
     if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
+    if (useG && a.f[F_TWINVT] > 0.0f && wt > 0.02f) wt *= expf(-fmaxf(0.0f, nr_distWide(gcen, gnb, w, h, x, y, sx, sy, fo0, ginv0, lf) - a.f[F_TWD0]) * a.f[F_TWINVT]);
     if (!isFar && (n == refA || n == refB)) { int r = n == refA ? 0 : 1; selx[r] = ux; sely[r] = uy; if (wt > 0.3f) okm |= 1 << r; }
     float rel = info[(n + 1) * NR_INFO_STRIDE + 6];      /* noise power of this frame relative to the centre */
     wt *= info[(n + 1) * NR_INFO_STRIDE + 5];

@@ -87,7 +87,9 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_TSKIP 37   /* temporal: distance above which the motion search runs */
 #define F_TSD 38     /* temporal: std of the pure-noise patch distance */
 #define F_MEZERO 39  /* motion estimation: extra cost of any non-zero vector (keeps noise from inventing motion in static areas) */
-#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 48..55 free */
+#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 50..55 free */
+#define F_TWD0 48    /* temporal: tolerated wide guide distance (nr_distWide: pure-noise mean + ofs * sd) */
+#define F_TWINVT 49  /* temporal: 1 / weight falloff of the wide guide distance, 0 = check off */
 #define F_GH 56      /* NLM guide: weight sharpness */
 #define F_W2GATE 57  /* 2nd pass: structure-gate protection 0..1 */
 #define F_W2K 58     /* 2nd pass: noise-power multiplier in the oracle Wiener gain */
