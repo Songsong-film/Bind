@@ -16,9 +16,9 @@ def read_prof(p):
 def curve(cv, L):
     t = np.clip(L, 0, 1) * 7; i = np.minimum(6, t.astype(np.int32)); f = t - i; return cv[i] * (1 - f) + cv[i + 1] * f
 HOLD = [(600, 300, 384, 384), (3400, 200, 384, 384), (3100, 1760, 384, 384), (2250, 1500, 384, 384), (2440, 100, 384, 384), (1840, 40, 1280, 1024), (200, 0, 1280, 1024)]
-def hold_mask(h, w, margin=48):
+def hold_mask(h, w, margin=48, rects=None):
     m = np.zeros((h, w), bool)
-    for x, y, cw, ch in HOLD: m[max(0, y - margin):y + ch + margin, max(0, x - margin):x + cw + margin] = True
+    for x, y, cw, ch in (HOLD if rects is None else rects): m[max(0, y - margin):y + ch + margin, max(0, x - margin):x + cw + margin] = True
     return m
 NF = 10
 def features(x, o, prof):
