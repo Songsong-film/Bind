@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """학습된 AI 보정 CNN(torch state_dict) -> src/nr_ai_weights.h (엔진 k_ai 배치).
-  python tools/ai/export_weights.py MODEL.pt src/nr_ai_weights.h [--note "학습 메모"]
+  python tools/ai/export_weights.py MODEL.pt src/nr_ai_weights.h [--note "학습 메모"] [--scale 0.7]
 배치(층마다): 가중치 [cin][9][C] (3x3 위치 k = ky*3+kx) 다음 bias[C]. 마지막 층의 출력은 C 개로 0 을 채운다(k_ai 가 항상 C 개를 계산)."""
 import argparse, torch, numpy as np
-ap = argparse.ArgumentParser(); ap.add_argument('model'); ap.add_argument('out'); ap.add_argument('--note', default='')
+ap = argparse.ArgumentParser(); ap.add_argument('model'); ap.add_argument('out'); ap.add_argument('--note', default=''); ap.add_argument('--scale', type=float, default=1.0, help='보정량 배율(마지막 층에 곱한다)')
 a = ap.parse_args(); sd = torch.load(a.model, map_location='cpu')
 ws = [k for k in sd if k.endswith('.weight')]; C = sd[ws[0]].shape[0]; NF = sd[ws[0]].shape[1]
+sd[ws[-1]] = sd[ws[-1]] * a.scale; sd[ws[-1][:-6] + 'bias'] = sd[ws[-1][:-6] + 'bias'] * a.scale
 flat, offs = [], []
 for wk in ws:
     w = sd[wk].numpy(); b = sd[wk[:-6] + 'bias'].numpy(); co, ci = w.shape[:2]
