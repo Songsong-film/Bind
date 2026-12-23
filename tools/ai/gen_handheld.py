@@ -4,11 +4,12 @@
 엔진 입력은 실제 이웃 프레임 그대로라서 실제 움직임과 가림이 들어간다. 빠르게 움직여 정렬되지 않는 곳은 valid 마스크로 뺀다.
   python tools/ai/gen_handheld.py BIND_CLI PROFILE FRAMES_DIR NAME c K [--hold x,y,w,h ...] [설정...]
 FRAMES_DIR: extract_video_crops.py 의 full 크롭(fNNNN.rimg). 출력 /tmp/ai/ds/NAME.npz (x, o, gt, ga/gb = 짝/홀 묶음 정답, n, valid, prof, hold).
-이름은 y12, x70 처럼 (카메라 글자 y 또는 x) + 센터 번호로 짓는다: train.py 가 첫 글자로 카메라를 묶는다.
+이름은 y12, x70, m56 처럼 (카메라 글자 y, x, m) + 센터 번호로 짓는다: train.py 가 첫 글자로 카메라를 묶는다.
 PROFILE 은 전체 프레임으로 잴 것: bind_cli 에 --roi 를 같이 주면 분석도 그 구역으로 제한된다."""
 import sys, os, subprocess, numpy as np, cv2
 from multiprocessing.pool import ThreadPool   # fork 는 OpenCV 스레드와 함께 쓰면 멈춘다
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from convert import read_rimg
+sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')]; from convert import read_rimg
+from ai_common import read_prof, curve
 DMIN, DMAX, T, ST, P = 6, 22, 192, 128, 40
 lum = lambda q: q.astype(np.float32).mean(-1)
 
@@ -55,7 +56,9 @@ def main():
     if r.returncode: print(r.stderr[-500:]); sys.exit(1)
     o = read_rimg(out)[..., :3]; os.remove(out); a, b, cnt = ground_truth(fr, c); gt = (a + b) / 2
     # 유효 영역: 묶음마다 8 프레임 이상, 저주파(시그마 4) 오차가 중앙값의 4배 이하
-    cv2.setNumThreads(4); lp = lambda q: cv2.GaussianBlur(q, (0, 0), 4); e = np.sqrt(lp(lp(lum(fr[c]) - lum(gt)) ** 2)); bad = cv2.dilate(((cnt < 8) | (e > 4 * np.median(e))).astype(np.uint8), np.ones((17, 17))) > 0
+    cv2.setNumThreads(4); lp = lambda q: cv2.GaussianBlur(q, (0, 0), 4); e = np.sqrt(lp(lp(lum(fr[c]) - lum(gt)) ** 2))
+    s = curve(read_prof(prof)[1], lp(lum(gt))); e = e / np.maximum(s / np.median(s), 1)   # 노이즈가 큰 어두운 곳을 움직임으로 오인하지 않게 한다
+    bad = cv2.dilate(((cnt < 8) | (e > 4 * np.median(e))).astype(np.uint8), np.ones((17, 17))) > 0
     f16 = lambda q: q.astype(np.float16)
     np.savez('/tmp/ai/ds/%s.npz' % name, x=fr[c], o=f16(o), gt=f16(gt), ga=f16(a), gb=f16(b), n=2 * float(np.median(cnt)), valid=~bad, prof=np.array(os.path.abspath(prof)), hold=np.array(hold, int).reshape(-1, 4))
     print(name, 'n %d valid %.3f' % (2 * np.median(cnt), (~bad).mean()))
