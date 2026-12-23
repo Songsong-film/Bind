@@ -136,7 +136,7 @@ static OfxStatus describeInContext(OfxImageEffectHandle eff) {
   dD(ps, "detail", "Preserve Detail (%)", 50, 0, 100, nullptr);
   dD(ps, "sharpen", "Sharpen (%)", 0, 0, 200, nullptr);
   dD(ps, "blend", "Blend Original (%)", 0, 0, 100, nullptr);
-  // AI 보정: 작은 CNN 이 고전 결과를 한 번 더 다듬는다. 계산량이 커서 GPU 권장 (CPU 는 4K 프레임당 1분 이상)
+  // AI 보정: 작은 U-Net 이 고전 결과를 한 번 더 다듬는다. 계산량이 커서 GPU 권장 (CPU 는 4K 프레임당 1분 이상)
   dB(ps, "ai", "AI Refinement (GPU recommended)", 0, nullptr);
   dD(ps, "aiAmt", "AI Strength (%)", 100, 0, 100, nullptr);
   // View 4..7: YCbCr 채널별 노이즈 보기 (Neat Video 프로파일 창의 Y / Cr / Cb Enhanced 패널에 해당). 항목은 끝에만 추가한다(저장된 프로젝트의 값 유지)
@@ -417,6 +417,6 @@ static OfxStatus mainEntry(const char* action, const void* handle, OfxPropertySe
   return kOfxStatReplyDefault;
 }
 static void setHost(OfxHost* h) { gHost = h; }
-static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, BIND_VERSION_MAJOR, BIND_VERSION_MINOR, setHost, mainEntry };
+static OfxPlugin gPlugin = { kOfxImageEffectPluginApi, 1, kPluginId, BIND_OFX_MAJOR, BIND_OFX_MINOR, setHost, mainEntry };
 NR_EXPORT int OfxGetNumberOfPlugins(void) { return 1; }
 NR_EXPORT OfxPlugin* OfxGetPlugin(int n) { return n == 0 ? &gPlugin : nullptr; }

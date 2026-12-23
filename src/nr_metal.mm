@@ -61,10 +61,17 @@ public:
   void trim() override { std::lock_guard<std::mutex> g(gMtx); dropCached(gPools[devKey].freeB); }
   bool finish(std::string& err) override {
     [cb commit]; [cb waitUntilCompleted];
-    bool good = cb.status != MTLCommandBufferStatusError;
-    if (!good) err = std::string("Metal command buffer failed: ") + (cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
+    bool good = cb.status != MTLCommandBufferStatusError && !uploadFailed;
+    if (uploadFailed) { err = "Metal: out of memory (AI weights)"; uploadFailed = false; }
+    else if (!good) err = std::string("Metal command buffer failed: ") + (cb.error ? [[cb.error localizedDescription] UTF8String] : "?");
     cb = [q commandBuffer];
     return good;
+  }
+  void upload(void* buf, size_t off, const float* src, size_t n) override {   // 작업 버퍼는 GPU 전용(private)이라 임시 공유 버퍼를 거쳐 복사한다. 명령 버퍼가 임시 버퍼를 끝날 때까지 잡고 있다
+    id<MTLBuffer> t = [dev newBufferWithBytes:src length:n * sizeof(float) options:MTLResourceStorageModeShared]; if (!t) { uploadFailed = true; return; }
+    id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+    [enc copyFromBuffer:t sourceOffset:0 toBuffer:(__bridge id<MTLBuffer>)buf destinationOffset:off * sizeof(float) size:n * sizeof(float)];
+    [enc endEncoding];
   }
   void launch(int kid, int w, int h, KArgs& a, void* arena, void* sC, void* sF, void* dst) override {
     if (w <= 0 || h <= 0) return;
@@ -83,7 +90,7 @@ public:
 private:
   static void dropCached(FreeList<void*>& fl) { fl.clear([](void* q) { gSize.erase(q); gBufs.erase(q); }); }
   id<MTLCommandQueue> q; id<MTLDevice> dev; void* devKey = nullptr; id<MTLCommandBuffer> cb; id<MTLComputePipelineState> pso[K_COUNT];
-  NSUInteger tgx[K_COUNT] = {}, tgy[K_COUNT] = {};
+  NSUInteger tgx[K_COUNT] = {}, tgy[K_COUNT] = {}; bool uploadFailed = false;
 };
 }  // namespace
 std::unique_ptr<Backend> make_metal_backend(void* queue, std::string& err) {

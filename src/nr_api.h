@@ -36,6 +36,7 @@ public:
   virtual const char* name() const = 0;
   virtual void* alloc(size_t floats) = 0;            // 디바이스(또는 호스트) 작업 버퍼. 실패 시 nullptr
   virtual void release(void* p) = 0;                 // 큐에 남은 작업이 끝난 뒤 재사용되도록 백엔드가 순서를 보장한다
+  virtual void upload(void* buf, size_t offset, const float* src, size_t floats) = 0;   // 호스트 -> 작업 버퍼 복사, launch 와 같은 순서로 실행. src 는 finish 뒤까지 살아 있어야 한다(상수 표)
   virtual void launch(int kernelId, int w, int h, KArgs& a, void* arena, void* srcC, void* srcF, void* dst) = 0;
   // 제출한 작업을 마무리한다. 실행/제출 오류가 있었으면 false 와 메시지를 돌려준다.
   // (호스트가 CUDA 스트림을 넘겨준 경우 OFX 규약대로 기다리지 않고 제출 오류만 검사한다)

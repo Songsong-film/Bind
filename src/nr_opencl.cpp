@@ -69,6 +69,10 @@ public:
     if (firstErr != CL_SUCCESS) { err = "OpenCL error " + std::to_string(firstErr) + (firstKernel >= 0 ? std::string(" in ") + kNames[firstKernel] : std::string()); return false; }
     return true;
   }
+  void upload(void* buf, size_t off, const float* src, size_t n) override {
+    cl_int e = clEnqueueWriteBuffer(q, (cl_mem)buf, CL_FALSE, off * sizeof(float), n * sizeof(float), src, 0, nullptr, nullptr);
+    if (e != CL_SUCCESS && firstErr == CL_SUCCESS) firstErr = e;
+  }
   void launch(int kid, int w, int h, KArgs& a, void* arena, void* sC, void* sF, void* dst) override {
     if (w <= 0 || h <= 0) return;
     a.i[I_W] = w; a.i[I_H] = h; cl_kernel kn = k[kid];

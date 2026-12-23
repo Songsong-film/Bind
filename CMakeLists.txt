@@ -39,7 +39,10 @@ if(NOT BIND_VERSION MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
 endif()
 set(BIND_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(BIND_VERSION_MINOR ${CMAKE_MATCH_2})
-message(STATUS "Bind version ${BIND_VERSION}")
+# OFX 내부 버전: 호스트는 저장된 프로젝트를 같은 major 의 플러그인으로 연다(OFX 규격). 이전 프로젝트가 계속 열리도록 major 는 1 로 두고 제품 버전은 minor 로만 올린다
+set(BIND_OFX_MAJOR 1)
+math(EXPR BIND_OFX_MINOR "${BIND_VERSION_MAJOR} * 100 + ${BIND_VERSION_MINOR}")
+message(STATUS "Bind version ${BIND_VERSION} (OFX ${BIND_OFX_MAJOR}.${BIND_OFX_MINOR})")
 
 # OpenFX 플러그인 식별자 (역DNS). 바꾸면 Resolve 가 다른 플러그인으로 인식하므로 릴리스 후에는 바꾸지 말 것.
 set(BIND_PLUGIN_ID "com.bindofx.bind" CACHE STRING "OpenFX plugin identifier / macOS bundle identifier")

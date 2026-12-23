@@ -1321,50 +1321,63 @@ NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
   dp[0] = o[0]; dp[1] = o[1]; dp[2] = o[2]; dp[3] = sp[3];
 NR_END
 
-/* ---- AI refinement: a small CNN (3x3 convolutions + ReLU, NR_AI_C channels) predicts a correction of the classic result
-        in units of the local noise std. Run on horizontal strips of the tile (I_STEP rows starting at tile row I_OY):
-        I_FIRST 0: copy KArgs floats f[0..I_W) to arena[I_A + I_OX ..] (weight upload, I_W <= 176)
+/* ---- AI refinement: a small U-Net (3x3 convolutions + ReLU, three resolution levels) predicts a correction of the classic result
+        in units of the local noise std. Run on horizontal strips of the tile (NR_AI_STRIP rows starting at tile row I_OY):
         I_FIRST 1: features of the strip -> I_AIOUT (NR_AI_NF planes): (o - box5(o)) / s0, (x - o) / sigma(L), sigma(L) / s0, 4L - 2
                    o = classic result (I_A + I_B plane groups), x = noisy centre (I_C), L = mean RGB of o, sigma = profile std x brightness curve
-        I_FIRST 2: one 3x3 convolution I_AIIN (I_AICIN planes) -> I_AIOUT (I_AICOUT planes), zero outside the strip, optional ReLU
-        I_FIRST 3: correction (I_AIIN planes 0..2) x sigma(L) x strength -> tile plane group I_AIOUT, only the strip rows whose
-                   receptive field lies inside the strip (rows NR_AI_R-2 .. I_STEP-NR_AI_R+2 of the strip = 10 convolution rows) */
+        I_FIRST 2: 3x3 convolution I_AIIN (I_AICIN planes) -> I_AIOUT (I_AICOUT planes), zero outside the strip, optional ReLU
+        I_FIRST 4: 2x2 convolution with stride 2 (input level = twice the output size) + ReLU
+        I_FIRST 5: 2x2 transposed convolution with stride 2 (input level = half the output size) + skip planes I_AISKIP, then ReLU
+                   2, 4, 5: launch rows = I_AISH x output groups; row block g computes output channels g*NR_AI_G .. +NR_AI_G-1
+        I_FIRST 3: correction (I_AIIN planes 0..2) x sigma(L) x strength -> tile plane group I_AIOUT, without the NR_AI_PAD rows at each strip edge */
 #if defined(__CUDACC__)
-  #define NR_UNROLL _Pragma("unroll")   /* keep the NR_AI_C accumulators in registers */
+  #define NR_UNROLL _Pragma("unroll")   /* keep the NR_AI_G accumulators in registers */
 #else
   #define NR_UNROLL
 #endif
 NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
-  int mode = a.i[I_FIRST];
-  if (mode == 0) { arena[a.i[I_A] + a.i[I_OX] + x] = a.f[x]; return; }
-  int w = a.i[I_EW], h = a.i[I_EH], sr = a.i[I_STEP], spx = w * sr, ty = a.i[I_OY] + y, px = w * h;
-  if (mode == 2) {
-    float acc[NR_AI_C];
-    GP const float* W = arena + a.i[I_AIW];
-    int cin = a.i[I_AICIN];
-    NR_UNROLL for (int co = 0; co < NR_AI_C; ++co) acc[co] = W[cin * 9 * NR_AI_C + co];
-    for (int ci = 0; ci < cin; ++ci) {
-      GP const float* in = arena + a.i[I_AIIN] + ci * spx;
-      for (int k = 0; k < 9; ++k) {
-        int yy = y + k / 3 - 1, xx = x + k % 3 - 1;
-        if (yy < 0 || yy >= sr || xx < 0 || xx >= w) continue;
-        float v = in[yy * w + xx]; GP const float* wr = W + (ci * 9 + k) * NR_AI_C;
-        NR_UNROLL for (int co = 0; co < NR_AI_C; ++co) acc[co] += wr[co] * v;
+  int mode = a.i[I_FIRST], w = a.i[I_EW], h = a.i[I_EH], sw = a.i[I_AISW], sr = a.i[I_AISH], spx = sw * sr;
+  if (mode == 2 || mode >= 4) {
+    float acc[NR_AI_G];
+    int g = y / sr, sy = y - g * sr, cin = a.i[I_AICIN], taps = mode == 2 ? 9 : 4;
+    GP const float* W = arena + a.i[I_AIW] + g * (cin * taps + 1) * NR_AI_G;
+    NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) acc[co] = W[cin * taps * NR_AI_G + co];
+    if (mode == 5) {
+      int isw = sw / 2, ipx = isw * (sr / 2), k = (sy & 1) * 2 + (x & 1);
+      GP const float* in = arena + a.i[I_AIIN] + (sy / 2) * isw + x / 2;
+      for (int ci = 0; ci < cin; ++ci) {
+        float v = in[ci * ipx]; GP const float* wr = W + (ci * 4 + k) * NR_AI_G;
+        NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) acc[co] += wr[co] * v;
+      }
+      GP const float* sk = arena + a.i[I_AISKIP] + g * NR_AI_G * spx + sy * sw + x;
+      NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) acc[co] += sk[co * spx];
+    } else {
+      int dn = mode == 4, isw = dn ? sw * 2 : sw, ish = dn ? sr * 2 : sr, ipx = isw * ish;
+      for (int ci = 0; ci < cin; ++ci) {
+        GP const float* in = arena + a.i[I_AIIN] + ci * ipx;
+        for (int k = 0; k < taps; ++k) {
+          int yy = dn ? sy * 2 + k / 2 : sy + k / 3 - 1, xx = dn ? x * 2 + k % 2 : x + k % 3 - 1;
+          if (yy < 0 || yy >= ish || xx < 0 || xx >= isw) continue;
+          float v = in[yy * isw + xx]; GP const float* wr = W + (ci * taps + k) * NR_AI_G;
+          NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) acc[co] += wr[co] * v;
+        }
       }
     }
-    int cout = a.i[I_AICOUT], relu = a.i[I_AIRELU];
-    NR_UNROLL for (int co = 0; co < NR_AI_C; ++co) if (co < cout) arena[a.i[I_AIOUT] + co * spx + y * w + x] = relu ? fmaxf(acc[co], 0.0f) : acc[co];
+    int cout = a.i[I_AICOUT] - g * NR_AI_G, relu = a.i[I_AIRELU];
+    GP float* out = arena + a.i[I_AIOUT] + g * NR_AI_G * spx + sy * sw + x;
+    NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) if (co < cout) out[co * spx] = relu ? fmaxf(acc[co], 0.0f) : acc[co];
     return;
   }
-  if (ty < 0 || ty >= h) { if (mode == 1) for (int c = 0; c < NR_AI_NF; ++c) arena[a.i[I_AIOUT] + c * spx + y * w + x] = 0.0f; return; }
+  int ty = a.i[I_OY] + y, px = w * h;
+  if (ty < 0 || ty >= h || x >= w) { if (mode == 1) for (int c = 0; c < NR_AI_NF; ++c) arena[a.i[I_AIOUT] + c * spx + y * sw + x] = 0.0f; return; }
   int i = ty * w + x;
   float o[3], sg[3];
   for (int c = 0; c < 3; ++c) o[c] = arena[a.i[I_A] + c * px + i] + arena[a.i[I_B] + c * px + i];
   float ln = o[0] * 0.57735027f, cy = NR_CURVE_AT(ln), cc = NR_CURVEC_AT(ln);
   sg[0] = fmaxf(a.f[F_AIS0] * cy, 1e-5f); sg[1] = fmaxf(a.f[F_AIS0 + 1] * cc, 1e-5f); sg[2] = fmaxf(a.f[F_AIS0 + 2] * cc, 1e-5f);
   if (mode == 3) {
-    if (y < NR_AI_R - 2 || y >= sr - (NR_AI_R - 2)) return;
-    for (int c = 0; c < 3; ++c) arena[a.i[I_AIOUT] + c * px + i] = arena[a.i[I_AIIN] + c * spx + y * w + x] * sg[c] * a.f[F_AIAMT];
+    if (y < NR_AI_PAD || y >= sr - NR_AI_PAD) return;
+    for (int c = 0; c < 3; ++c) arena[a.i[I_AIOUT] + c * px + i] = arena[a.i[I_AIIN] + c * spx + y * sw + x] * sg[c] * a.f[F_AIAMT];
     return;
   }
   /* mode 1: features */
@@ -1376,7 +1389,7 @@ NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
       for (int c = 0; c < 3; ++c) bx[c] += arena[a.i[I_A] + c * px + j] + arena[a.i[I_B] + c * px + j];
     }
   }
-  GP float* F = arena + a.i[I_AIOUT] + y * w + x;
+  GP float* F = arena + a.i[I_AIOUT] + y * sw + x;
   for (int c = 0; c < 3; ++c) {
     float s0 = fmaxf(a.f[F_AIS0 + c], 1e-6f);
     F[c * spx] = (o[c] - bx[c] * (1.0f / 25.0f)) / s0;

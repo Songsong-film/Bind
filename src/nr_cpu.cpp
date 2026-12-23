@@ -9,6 +9,7 @@
 #include <map>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 namespace nr {
 namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
@@ -38,6 +39,7 @@ public:
   void release(void* p) override { pool().put((float*)p); }
   bool finish(std::string&) override { return true; }
   void trim() override { pool().trim(); }
+  void upload(void* buf, size_t off, const float* src, size_t n) override { std::memcpy((float*)buf + off, src, n * sizeof(float)); }
   void launch(int kid, int w, int h, KArgs& a, void* arena, void* sC, void* sF, void* dst) override {
     a.i[I_W] = w; a.i[I_H] = h; KFn fn = kTable[kid]; const KArgs& ka = a;
     unsigned nt = std::max(1u, std::thread::hardware_concurrency());

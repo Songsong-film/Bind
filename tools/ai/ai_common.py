@@ -30,11 +30,16 @@ def features(x, o, prof):
     f = np.concatenate([(oo - blur) / sref, (xo - oo) / sm, sm / sref, L[..., None] * 4 - 2], -1).astype(np.float32)
     return f, sm, oo, xo
 class Net(nn.Module):
-    def __init__(s, C=16, L=10, nf=NF):
-        super().__init__(); ls = [nn.Conv2d(nf, C, 3, padding=1), nn.ReLU()]
-        for _ in range(L - 2): ls += [nn.Conv2d(C, C, 3, padding=1), nn.ReLU()]
-        ls += [nn.Conv2d(C, 3, 3, padding=1)]; s.body = nn.Sequential(*ls)
-        for m in s.body:   # Kaiming 초기화: PyTorch 기본 초기화는 출력이 0 근처에 오래 머무는 평탄기에 자주 걸린다
-            if isinstance(m, nn.Conv2d): nn.init.kaiming_normal_(m.weight, nonlinearity='relu'); nn.init.zeros_(m.bias)
-        with torch.no_grad(): s.body[-1].weight.mul_(0.1)
-    def forward(s, f, sm): return s.body(f) * sm   # residual in YCC units
+    """3단계 U-Net (전체, 1/2, 1/4 해상도): 3x3 합성곱 + ReLU, 2x2 스트라이드 합성곱으로 내려가고 2x2 전치 합성곱으로 올라오며 같은 단계의 특징을 더한다.
+    한 화소가 보는 범위 약 60px, 화소당 곱셈 약 5.9만 번. 채널 수는 엔진의 NR_AI_G(24) 배수여야 한다."""
+    def __init__(s, c=(24, 48, 96), n=(2, 2, 4, 2, 1), nf=NF):
+        super().__init__(); a, b, k = c
+        st = lambda i, o, m: nn.Sequential(*[l for j in range(m) for l in (nn.Conv2d(i if j == 0 else o, o, 3, padding=1), nn.ReLU())])
+        s.e0 = st(nf, a, n[0]); s.d1 = nn.Conv2d(a, b, 2, 2); s.e1 = st(b, b, n[1]); s.d2 = nn.Conv2d(b, k, 2, 2); s.m = st(k, k, n[2])
+        s.u2 = nn.ConvTranspose2d(k, b, 2, 2); s.x1 = st(b, b, n[3]); s.u1 = nn.ConvTranspose2d(b, a, 2, 2); s.x0 = st(a, a, n[4]); s.out = nn.Conv2d(a, 3, 3, padding=1)
+        for m in s.modules():   # Kaiming 초기화: PyTorch 기본 초기화는 출력이 0 근처에 오래 머무는 평탄기에 자주 걸린다
+            if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)): nn.init.kaiming_normal_(m.weight, nonlinearity='relu'); nn.init.zeros_(m.bias)
+        with torch.no_grad(): s.out.weight.mul_(0.1)
+    def order(s): return [q for t in (s.e0, s.d1, s.e1, s.d2, s.m, s.u2, s.x1, s.u1, s.x0, s.out) for q in t.modules() if isinstance(q, (nn.Conv2d, nn.ConvTranspose2d))]   # 엔진에서 실행하는 순서
+    def forward(s, f, sm):   # f 의 크기는 4의 배수. residual in YCC units
+        r = nn.functional.relu; a = s.e0(f); b = s.e1(r(s.d1(a))); c = s.m(r(s.d2(b))); b = s.x1(r(s.u2(c) + b)); return s.out(s.x0(r(s.u1(b) + a))) * sm
