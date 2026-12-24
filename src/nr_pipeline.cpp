@@ -415,7 +415,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
-    if (dct) {                                                // DCT 위너의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
+    if (dct || useAI) {                                       // DCT 위너와 AI 보정의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
       KArgs c = base(0); c.i[I_FIRST] = 0; c.i[I_A] = oT; c.i[I_L] = oCL; be.launch(K_DCTW, ew, eh, c, arena, arena, arena, arena);
     }
     if (P.spatial || P.sharpen) {   // 국소 SNR 게이트: 디테일이 뚜렷한 곳은 공간 NR을 약하게
@@ -475,7 +475,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       const int sw = (ew + 3) & ~3; int buf[3][2]; size_t bo = offAiS;   // 단계 l 의 두 버퍼: 합성곱마다 번갈아 쓰고, 내려가기 직전 결과는 올라올 때 더할 때까지 그대로 둔다
       for (int l = 0; l < 3; ++l) for (int q = 0; q < 2; ++q) { buf[l][q] = (int)bo; bo += (size_t)kAiCh[l] * (sw >> l) * (NR_AI_STRIP >> l); }
       for (int r0 = -NR_AI_PAD; r0 + NR_AI_PAD < eh; r0 += NR_AI_STRIP - 2 * NR_AI_PAD) {
-        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OY] = r0;
+        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OY] = r0;
         for (int c = 0; c < 3; ++c) fa.f[F_AIS0 + c] = P.sig0[c];
         be.launch(K_AI, sw, NR_AI_STRIP, fa, arena, arena, arena, arena);
         int lv = 0, cur = 0, skip[3] = {};
@@ -491,6 +491,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       KArgs s = base(0); s.i[I_A] = accOff; s.i[I_B] = oD; s.i[I_C] = accOff; s.i[I_HASB] = 1; be.launch(K_SUB, ew, eh, s, arena, arena, arena, arena);
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
+    if (P.view == 8) { f.i[I_B] = oT; f.i[I_G] = oG; }
     f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; finishArgs(f);
     be.launch(K_FINISH, x1 - x0, y1 - y0, f, arena, cen.data, arena, J.dst.data);
   }

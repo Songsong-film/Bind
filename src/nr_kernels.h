@@ -1271,6 +1271,12 @@ NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
   int ew = a.i[I_EW], px = ew * a.i[I_EH], i = (y + a.i[I_OY]) * ew + (x + a.i[I_OX]);
   int gx = a.i[I_GX0] + x, gy = a.i[I_GY0] + y, mode = a.i[I_MODE], view = a.i[I_VIEW];
   GP const float* sp = SRCC_PX(gx, gy);
+  if (view == 8) {   /* training data (bind_cli only): temporal filter result, noise gain in alpha */
+    float t[3]; nr_ycc2rgb(arena[a.i[I_B] + i], arena[a.i[I_B] + px + i], arena[a.i[I_B] + 2 * px + i], &t[0], &t[1], &t[2]);
+    GP float* qp = (GP float*)(dst + (nr_i64)(gy - a.i[I_DST + 1]) * (nr_i64)a.i[I_DST + 4]) + 4 * (gx - a.i[I_DST]);
+    qp[0] = t[0]; qp[1] = t[1]; qp[2] = t[2]; qp[3] = arena[a.i[I_G] + i];
+    return;
+  }
   if (view >= 4) {   /* channel noise view: Y / Cr / Cb, or the three side by side (each panel shows the same source strip) */
     int eh = a.i[I_EH], ex = x + a.i[I_OX], ey = y + a.i[I_OY], src = a.i[I_NVSRC], hasB = a.i[I_HASB];
     float v[3], m[3] = { 0.0f, 0.0f, 0.0f }, mv[3], mm[3];
@@ -1323,7 +1329,8 @@ NR_END
 
 /* ---- AI refinement: a small U-Net (3x3 convolutions + ReLU, three resolution levels) predicts a correction of the classic result
         in units of the local noise std. Run on horizontal strips of the tile (NR_AI_STRIP rows starting at tile row I_OY):
-        I_FIRST 1: features of the strip -> I_AIOUT (NR_AI_NF planes): (o - box5(o)) / s0, (x - o) / sigma(L), sigma(L) / s0, 4L - 2
+        I_FIRST 1: features of the strip -> I_AIOUT (NR_AI_NF planes): (o - box5(o)) / s0, (x - o) / sigma(L), sigma(L) / s0, 4L - 2,
+                   (t - o) / (g sigma(L)), 4g - 2: t = temporal result before the spatial stages, g = its noise gain (detail the spatial stages removed is still in t)
                    o = classic result (I_A + I_B plane groups), x = noisy centre (I_C), L = mean RGB of o, sigma = profile std x brightness curve
         I_FIRST 2: 3x3 convolution I_AIIN (I_AICIN planes) -> I_AIOUT (I_AICOUT planes), zero outside the strip, optional ReLU
         I_FIRST 4: 2x2 convolution with stride 2 (input level = twice the output size) + ReLU
@@ -1397,5 +1404,8 @@ NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
     F[(6 + c) * spx] = sg[c] / s0;
   }
   F[9 * spx] = ln * 4.0f - 2.0f;
+  float g = fmaxf(arena[a.i[I_AIGN] + i], 0.1f);
+  for (int c = 0; c < 3; ++c) F[(10 + c) * spx] = (arena[a.i[I_AIT] + c * px + i] - o[c]) / (sg[c] * g);
+  F[13 * spx] = g * 4.0f - 2.0f;
 NR_END
 #endif

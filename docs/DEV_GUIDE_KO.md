@@ -41,6 +41,7 @@ bind_cli.exe --frames f0.rimg,f1.rimg,f2.rimg,f3.rimg,f4.rimg --center-index 2 -
 
 ### CI 자동 검증과 CUDA 수동 검증
 - **OpenCL**: GitHub Actions 의 `opencl-parity` 잡이 pocl(CPU 기반 OpenCL 구현)로 `bind_cli --backend opencl --compare cpu` 를 매번 실행한다(영상 5프레임 + 정지 1프레임). 커널 로직 오류는 여기서 잡힌다. 실제 GPU 드라이버 차이(부동소수 정밀도 등)는 위 방법으로 사용자 PC 에서 따로 확인해야 한다. GPU 가 없는 PC 에서 CPU 구현으로 돌리려면 `BIND_CL_TYPE=cpu`(또는 `all`).
+- **CPU 의 AI 합성곱**: AVX2+FMA 가 있으면 `src/nr_cpu_ai.h`, 없으면 공용 커널(`k_ai`)을 쓴다. `k_ai` 의 합성곱을 고치면 두 곳을 같이 고치고, `BIND_NO_AVX2=1` 로 두 결과를 비교한다(차이는 반정밀도 반올림 수준이어야 한다).
 - **CUDA**: CI 에 NVIDIA GPU 가 없어 자동 검증이 불가능하다. NVIDIA GPU PC 에서 다음을 한 번 실행해 결과(`COMPARE`, `TIME` 줄)를 보내 달라.
   1. `python tools/make_parity_frames.py frames --size 1920x1080` (numpy 필요, 합성 프레임 5장 생성) 또는 위의 실제 프레임 사용
   2. `bind_cli.exe --frames frames/f0.rimg,frames/f1.rimg,frames/f2.rimg,frames/f3.rimg,frames/f4.rimg --center-index 2 --out out.rimg --backend cuda --compare cpu --iters 5 --profile auto quality=1`

@@ -167,7 +167,7 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
    Slots the other stages use for other things. Strip buffers of level l are (I_AISW x I_AISH) = (strip width x strip rows) >> l; the strip starts at tile row I_OY.
    Tile origins lie on a 32 px grid of the image, so the 4 px grid of the network is the same for every tile and render region. */
 #define NR_AI_G 24        /* output channels computed by one work item; every layer has a multiple of NR_AI_G channels (one launch row block per group) */
-#define NR_AI_NF 10       /* input features */
+#define NR_AI_NF 14       /* input features */
 #define NR_AI_PAD 32      /* strip rows (multiple of 4) next to a strip edge that are not used: the receptive radius of the network is 31 px */
 #define NR_AI_R 34        /* halo: network 31 + the 5x5 box of the features 2 + 1 */
 #define NR_AI_STRIP 256   /* strip rows at full resolution */
@@ -180,6 +180,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_AISKIP I_B      /* mode 5: skip planes added before the ReLU */
 #define I_AISW I_DSW      /* strip width / rows of the output level (mode 3: of the input) */
 #define I_AISH I_DSH
+#define I_AIT I_L         /* mode 1: result of the temporal filter before the spatial stages (3 planes) */
+#define I_AIGN I_S        /* mode 1: noise gain of the temporal filter (std after / before) */
 #define F_AIS0 F_T0       /* noise std of Y, c1, c2 (profile totals) (3) */
 #define F_AIAMT F_AMOUNT  /* strength of the correction 0..1 */
 

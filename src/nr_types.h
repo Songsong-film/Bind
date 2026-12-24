@@ -24,7 +24,7 @@ struct Params {
   float sAmtBC[kBands];          // 색차 채널의 대역별 제거량 (색 얼룩은 거친 대역에 몰려 있고, 색 디테일 손실은 눈에 덜 띈다)
   int   sharpen, noOver; float shB[3], shC[3];
   int   mixOn; float mix, mixC[3];
-  int   view;                    // 0 결과, 1 원본, 2 제거된 노이즈, 3 시간필터 마스크, 4 Y / 5 Cr / 6 Cb 노이즈 강조, 7 Y|Cr|Cb 세 패널
+  int   view;                    // 0 결과, 1 원본, 2 제거된 노이즈, 3 시간필터 마스크, 4 Y / 5 Cr / 6 Cb 노이즈 강조, 7 Y|Cr|Cb 세 패널, 8 시간 필터 결과(알파 = 노이즈 배율, 학습 표본용. 메뉴에는 없다)
   int   nvSrc;                   // 채널 노이즈 보기(view 4..7)의 대상: 0 입력 프레임(노이즈 처리를 건너뛰어 빠름), 1 노이즈 리덕션 결과
   float nvGain;                  // 채널 노이즈 보기 대비 배율 (1 = 노이즈 표준편차를 화면 밝기 0.12 로)
   float nvPos;                   // 세 패널 보기: 패널에 보여 줄 세로 띠의 가로 위치 (0 왼쪽 .. 1 오른쪽)
@@ -118,12 +118,12 @@ inline void ycrcb_sigma(const float opp[3], float out[3]) {
   double rows[3][3]; for (int k = 0; k < 3; ++k) { rows[0][k] = Yw[k]; rows[1][k] = ((k == 0 ? 1.0 : 0.0) - Yw[k]) / 1.5748; rows[2][k] = ((k == 2 ? 1.0 : 0.0) - Yw[k]) / 1.8556; }
   for (int r = 0; r < 3; ++r) { double v = 0; for (int c = 0; c < 3; ++c) { double t = 0; for (int k = 0; k < 3; ++k) t += rows[r][k] * A[k][c]; v += t * t * (double)opp[c] * opp[c]; } out[r] = (float)std::sqrt(v); }
 }
-inline bool noise_view_only(const Params& P) { return P.view >= 4 && P.nvSrc == 0; }   // 입력 프레임의 채널 노이즈 보기: 노이즈 처리 단계를 모두 건너뛴다
+inline bool noise_view_only(const Params& P) { return P.view >= 4 && P.view < 8 && P.nvSrc == 0; }   // 입력 프레임의 채널 노이즈 보기: 노이즈 처리 단계를 모두 건너뛴다
 // 거친 탐색 범위가 늘어나는 최대 프레임 간격 배수 (프레임당 속도 +-motion 을 dt 배까지 허용)
 inline int mv_dt_cap(const Params& P) { return std::max(1, std::min(P.mvDt, P.radius)); }
 inline int halo_for(const Params& P) {
   if (noise_view_only(P)) return NR_NVR + 2;
-  int h = P.view >= 4 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
+  int h = P.view >= 4 && P.view < 8 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
   if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0) + (P.tGuide && P.twW > 0.f ? 5 : 0);   // 넓은 영역 검사(nr_distWide)는 화소에서 6px 까지 읽는다
     if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;

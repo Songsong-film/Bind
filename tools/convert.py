@@ -44,10 +44,10 @@ def write_rimg(path, rgb):
         f.write(struct.pack('<4sIIIII', b'RIMG', 1, w, h, 1, 1)); f.write(rgba.tobytes())
 
 
-def read_rimg(path):
+def read_rimg(path, alpha=False):
     d = open(path, 'rb').read(); magic, ver, w, h, fmt, flags = struct.unpack('<4sIIIII', d[:24])
     if magic != b'RIMG' or fmt != 1: raise ValueError('not a rimg file: ' + path)
-    return np.frombuffer(d[24:], np.float16).reshape(h, w, 4).astype(np.float32)[:, :, :3]
+    return np.frombuffer(d[24:], np.float16).reshape(h, w, 4).astype(np.float32)[:, :, :4 if alpha else 3]
 
 
 def save_image(path, rgb, bits=8, gain=1.0):

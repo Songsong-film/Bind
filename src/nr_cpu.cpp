@@ -3,6 +3,7 @@
 #include "nr_api.h"
 #include "nr_bufcache.h"
 #include "nr_kernels.h"       // CPU 버전으로 컴파일된 동일 커널
+#include "nr_cpu_ai.h"
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -44,9 +45,12 @@ public:
     a.i[I_W] = w; a.i[I_H] = h; KFn fn = kTable[kid]; const KArgs& ka = a;
     unsigned nt = std::max(1u, std::thread::hardware_concurrency());
     if ((long long)w * h < 4096) nt = 1;
+    static const bool avx2 = cpu_has_avx2() && !std::getenv("BIND_NO_AVX2");
+    const bool conv = avx2 && kid == K_AI && (a.i[I_FIRST] == 2 || a.i[I_FIRST] == 4 || a.i[I_FIRST] == 5);
     std::atomic<int> next(0); const int chunk = 4;
     auto work = [&]() { for (;;) { int y = next.fetch_add(chunk); if (y >= h) break; int ye = std::min(h, y + chunk);
-      for (int yy = y; yy < ye; ++yy) for (int x = 0; x < w; ++x) fn(x, yy, (float*)arena, (const char*)sC, (const char*)sF, (char*)dst, ka); } };
+      if (conv) for (int yy = y; yy < ye; ++yy) ai_conv_row(yy, w, (float*)arena, ka);
+      else for (int yy = y; yy < ye; ++yy) for (int x = 0; x < w; ++x) fn(x, yy, (float*)arena, (const char*)sC, (const char*)sF, (char*)dst, ka); } };
     if (nt == 1) { work(); return; }
     std::vector<std::thread> th; for (unsigned i = 1; i < nt; ++i) th.emplace_back(work); work(); for (auto& t : th) t.join();
   }
