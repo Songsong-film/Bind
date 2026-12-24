@@ -17,7 +17,7 @@ namespace nr {
 //          mvDt(0..6) 빠른 패닝: 먼 이웃 프레임의 모션 탐색 범위를 프레임 간격에 비례해 넓힌다 (최대 배수, 0/1 = 끔)
 //          deblock(0/1) 압축 블록 격자 디블로킹(색차), dbKY dbKC
 //          dctw(0/1) 8x8 DCT 위너, dctBeta(부분 노이즈 복원) dctK dctR dctRA dctRG dctStep(px) dctLow, nlmR(NLM 탐색 반경)
-//          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7)
+//          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7, 8 = 학습 표본용 시간 필터 결과)
 //          (채널 노이즈 보기, view 4 Y / 5 Cr / 6 Cb / 7 세 패널) nvSrc(0 입력/1 결과) nvGain(%) nvPos(%, 세 패널의 띠 위치) nvLabel(0/1)
 //          ai(0/1) AI 보정(작은 CNN, GPU 권장) aiAmt(%, 기본 100)
 //          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats) curveC(8 floats, 색차 곡선; 없으면 curve)
@@ -104,14 +104,15 @@ inline void params_from_settings(const KV& kv, Params& P) {
   float sh = (float)(kv_d(kv, "sharpen", 0) / 100.0);
   P.sharpen = sh > 0.f ? 1 : 0; P.noOver = 1; P.shB[0] = sh; P.shB[1] = sh; P.shB[2] = sh * 0.5f; P.shC[0] = 1.f; P.shC[1] = 0.f; P.shC[2] = 0.f;
   float blend = (float)(kv_d(kv, "blend", 0) / 100.0); P.mixOn = blend > 0.f; P.mix = 1.f - blend;
-  P.view = std::max(0, std::min(7, (int)kv_d(kv, "view", 0)));
+  P.view = std::max(0, std::min(8, (int)kv_d(kv, "view", 0)));
+  if (P.view == 8) { P.spatial = 0; P.sharpen = 0; }   // 시간 필터까지만
   P.nvSrc = kv_d(kv, "nvSrc", 0) > 0.5 ? 1 : 0; P.nvGain = (float)std::max(0.05, kv_d(kv, "nvGain", 100) / 100.0); P.nvPos = (float)std::max(0.0, std::min(1.0, kv_d(kv, "nvPos", 50) / 100.0));
   P.nvLabel = kv_d(kv, "nvLabel", 1) > 0.5 ? 1 : 0;
   finalize_params(P);
 }
 // 반복 프레임 허용 시 가져와야 하는 프레임 반경
 inline int effective_radius(const KV& kv) {
-  if (kv_d(kv, "view", 0) >= 4 && kv_d(kv, "nvSrc", 0) < 0.5) return 0;   // 입력 프레임의 채널 노이즈 보기: 이웃 프레임이 필요 없다
+  if (kv_d(kv, "view", 0) >= 4 && kv_d(kv, "view", 0) < 8 && kv_d(kv, "nvSrc", 0) < 0.5) return 0;   // 입력 프레임의 채널 노이즈 보기: 이웃 프레임이 필요 없다
   int R = std::max(0, std::min(kMaxR, (int)kv_d(kv, "temporal", 2))); double rr = kv_d(kv, "repeat", 0) / 100.0;
   if (R > 0 && rr > 0) R = std::min(kMaxR, R + (int)std::lround(R * rr / (1.0 - rr)));
   return R;

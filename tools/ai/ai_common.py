@@ -1,6 +1,7 @@
 """AI 보정 CNN 공용: YCC 변환(엔진 nr_rgb2ycc 와 같은 식), 프로파일 읽기, 밝기 곡선, 평가 크롭(HOLD, DSCF3615 4K 좌표),
 특징(k_ai 모드 1 과 같은 식), 망 구조(k_ai 모드 2: 3x3 합성곱 + ReLU)."""
-import numpy as np, cv2, torch, torch.nn as nn
+import os, sys, subprocess, numpy as np, cv2, torch, torch.nn as nn
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); from convert import read_rimg
 S3, S2, S6 = np.sqrt(3), np.sqrt(2), np.sqrt(6)
 def rgb2ycc(x): return np.stack([(x[..., 0] + x[..., 1] + x[..., 2]) / S3, (x[..., 0] - x[..., 2]) / S2, (x[..., 0] - 2 * x[..., 1] + x[..., 2]) / S6], -1).astype(np.float32)
 def ycc2rgb(y):
@@ -20,14 +21,19 @@ def hold_mask(h, w, margin=48, rects=None):
     m = np.zeros((h, w), bool)
     for x, y, cw, ch in (HOLD if rects is None else rects): m[max(0, y - margin):y + ch + margin, max(0, x - margin):x + cw + margin] = True
     return m
-NF = 10
-def features(x, o, prof):
-    """x noisy centre RGB, o engine output RGB -> (H,W,NF) features, sigma map (H,W,3) in YCC"""
+def run_cli(cli, prof, frames, center, out, sets):
+    """bind_cli 로 한 프레임을 렌더해 읽는다 (out 은 임시 파일). sets 에 view=8 을 넣으면 시간 필터 결과(알파 = 노이즈 배율)가 나온다"""
+    r = subprocess.run([cli, '--frames', ','.join(frames), '--center-index', str(center), '--out', out, '--profile', prof, 'gamma=0', 'temporal=%d' % center] + sets, capture_output=True, text=True)
+    if r.returncode: sys.exit(r.stderr[-500:])
+    v = read_rimg(out, True); os.remove(out); return v
+NF = 14
+def features(x, o, prof, t):
+    """x noisy centre RGB, o engine output RGB, t temporal filter result RGB + noise gain (bind_cli view=8) -> (H,W,NF) features, sigma map (H,W,3) in YCC"""
     s0, cv, cc = prof; xo, oo = rgb2ycc(x), rgb2ycc(o); L = oo[..., 0] / S3
     sm = np.stack([s0[0] * curve(cv, L), s0[1] * curve(cc, L), s0[2] * curve(cc, L)], -1).astype(np.float32); sm = np.maximum(sm, 1e-5)
     blur = np.stack([cv2.blur(oo[..., k], (5, 5), borderType=cv2.BORDER_REFLECT) for k in range(3)], -1)
     sref = np.array([s0[0], s0[1], s0[2]], np.float32)
-    f = np.concatenate([(oo - blur) / sref, (xo - oo) / sm, sm / sref, L[..., None] * 4 - 2], -1).astype(np.float32)
+    g = np.maximum(t[..., 3:4], 0.1); f = np.concatenate([(oo - blur) / sref, (xo - oo) / sm, sm / sref, L[..., None] * 4 - 2, (rgb2ycc(t[..., :3]) - oo) / (sm * g), g * 4 - 2], -1).astype(np.float32)
     return f, sm, oo, xo
 class Net(nn.Module):
     """3단계 U-Net (전체, 1/2, 1/4 해상도): 3x3 합성곱 + ReLU, 2x2 스트라이드 합성곱으로 내려가고 2x2 전치 합성곱으로 올라오며 같은 단계의 특징을 더한다.

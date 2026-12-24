@@ -5,16 +5,22 @@
 유지율의 이동 평균을 재고, 목표(--keepe, --keept, --tf)보다 낮은 동안만 그 항의 세기를 올린다(라그랑주 승수, 상한 keepw/keepf). 배치마다 relu 로 벌점을 주던 이전 방식은
 배치 잡음이 한쪽으로만 밀어 목표를 넘겼고, 그만큼 노이즈를 덜 지웠다. 움직이는 물체 표본(o*)에는 적용하지 않는다(물체 질감이 정답보다 날카로워짐).
 순전파는 bf16 자동 변환 + channels_last 로 돈다. AMX 가 있는 CPU 에서 약 7배 빨랐다.
-배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI).
-공통: --prof PROFILE --val m56,y56,x70,s76. --cams 의 순서는 카메라 글자의 이름순(f, m, x, y)이다. RED 는 학습에 쓰지 않는다.
+배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
+공통: --prof PROFILE --val m56,y56,x70,s76. --cams 의 순서는 카메라 글자의 이름순(f, m, r, x, y)이다. 1~7 은 특징 10개, 네 카메라(PR #31), 8 부터는 시간 필터 결과를 더한 특징 14개, 다섯 카메라다.
   1) Kaiming 초기화에서 4000회 (F,Y,X), 이어서 약 9000회 (F,Y,X,M), --keepw 20 --keepf 40 --keept 0.8 --keepe 0.97                      # 이 스크립트의 이전 판 (배치마다 relu 벌점)
   2) 1 에서 --it 10000 --keepw 20 --keepf 20 --keept 0.8 --keepe 0.98 --out p1.pt
   3) p1 에서 약 2250회, 1 과 같은 이전 판, --keepf 40 --keepe 0.97 --ps 96 --bs 24  -> p3.pt
   4) p3 에서 약 3000회 --keepw 100 --keepf 40 --keept 0.8 --keepe 0.985 --tf m:0.6 --out p4.pt
   5) p4 에서 약 3000회 --keepw 100 --keepf 100 --keept 0.8 --keepe 0.99 --tf m:0.65,x:0.95,y:0.8,f:0.9 --out p5.pt
   6) p3 과 p5 의 가중치 평균에서 --it 10000 --lr 4e-4 --keepw 100 --keepf 100 --keept 0.8 --keepe 0.99 --tf m:0.55,x:0.95,y:0.8,f:0.88 --gauge 0.4 --ljit 0.35 --ema 0.9995 --out p6.pt
-  7) export_weights.py p6.pt,p6.pt,p4.pt src/nr_ai_weights.h --scale 0.8     # 같은 줄기에서 갈라진 모델이라 평균할 수 있다
-3, 4, 5 는 도중에 멈춘 점을 썼다. 정확히 같은 가중치를 다시 만드는 순서가 아니라 과정의 기록이다. 새로 학습할 때는 6 의 설정으로 처음부터 길게 돌리는 것부터 해 볼 것.
+  7) (p6 x 2 + p4) / 3 -> u.pt     # 같은 줄기에서 갈라진 모델이라 평균할 수 있다. PR #31 은 이것을 --scale 0.8 로 내보냈다
+8~10 공통: --lr 4e-4 --ps 96 --bs 24 --mg 8 --clip 1 --ema 0.9995 --gauge 0.4 --ljit 0.35, --train F,Y,X,M,R
+  8) --init u.pt --it 10000 중 약 3300회 --keepw 200 --keepf 200 --keept 0.8 --keepe 0.99 --tf m:0.5,x:0.95,y:0.85,f:0.9,r:0.95 --cams 0.22,0.17,0.14,0.15,0.32 --out t1.pt   # 과하게 선명해져 멈춤
+  9) --init t1.pt --it 6000 --keepw 100 --keepf 50 --keepe 0.98 --te y:0.95,x:0.96,r:0.96 --tf m:0.5,x:0.85,y:0.8,f:0.88,r:0.8 --cams (8 과 같음) --out t2.pt
+  10) t2 와 u 의 평균에서 --it 9000 --keepw 100 --keepf 50 --keepe 0.985 --te y:0.98,x:0.98,r:0 --tf m:0.58,x:0.9,y:0.8,f:0.92,r:0 --cams 0.2,0.15,0.07,0.15,0.43 --out t3.pt
+  11) export_weights.py t3.pt,t3.pt,t2.pt src/nr_ai_weights.h --scale 0.65
+3, 4, 5, 8 은 도중에 멈춘 점을 썼다. 정확히 같은 가중치를 다시 만드는 순서가 아니라 과정의 기록이다. 새로 학습할 때는 6 의 설정으로 처음부터 길게 돌리는 것부터 해 볼 것.
+함정: RED DRAGON 에 유지율 목표를 주면(9) 얼굴이 과하게 선명해졌다(정답이 약간 흐리고 쓸 수 있는 패치가 적다). 10 에서는 목표를 끄고(r:0) 비율도 줄였다.
 함정: ALEXA MINI 의 약한 질감 목표를 높이면(0.65 이상) 평평한 면에 고주파 노이즈를 되살렸다. 삼각대 정답에 남은 고정 패턴 노이즈 탓으로 추정한다."""
 import sys, os, time, copy, queue, threading, argparse, numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from ai_common import *
@@ -22,15 +28,15 @@ ap = argparse.ArgumentParser(); ap.add_argument('--it', type=int, default=6000);
 ap.add_argument('--ps', type=int, default=64); ap.add_argument('--bs', type=int, default=24); ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--out', default='m.pt'); ap.add_argument('--prof', required=True); ap.add_argument('--ds', default='/tmp/ai/ds')
 ap.add_argument('--cams', default='', help='카메라 묶음(이름순)마다 뽑는 비율, 예: 0.5,0.5 (비우면 표본마다 같은 확률)'); ap.add_argument('--init', default=''); ap.add_argument('--keepw', type=float, default=0.0); ap.add_argument('--keepf', type=float, default=0.0, help='약한 질감 항의 최대 세기 (--keepw 는 윤곽)'); ap.add_argument('--keept', type=float, default=0.85, help='약한 질감 유지율 목표'); ap.add_argument('--keepe', type=float, default=1.0, help='윤곽 유지율 목표'); ap.add_argument('--faint', default='0.25,1'); ap.add_argument('--kb2', type=float, default=0.5)
 ap.add_argument('--gauge', type=float, default=0.0, help='특징 흔들기: 프로파일 기준값(특징 0-2, 6-8)에 exp(U(-g, g)) 를 곱한다'); ap.add_argument('--ljit', type=float, default=0.0, help='밝기 특징에 U(-v, v) 를 더한다')
-ap.add_argument('--tf', default='', help='카메라별 약한 질감 목표, 예: m:0.6,f:0.8 (없으면 --keept)'); ap.add_argument('--eta', type=float, default=0.1, help='세기를 조절하는 속도'); ap.add_argument('--mg', type=int, default=0, help='손실에서 빼는 패치 가장자리 화소'); ap.add_argument('--ema', type=float, default=0.0, help='가중치 이동 평균 (저장·평가에 쓴다)'); ap.add_argument('--clip', type=float, default=0.0, help='기울기 크기 상한')
+ap.add_argument('--tf', default='', help='카메라별 약한 질감 목표, 예: m:0.6,f:0.8 (없으면 --keept)'); ap.add_argument('--te', default='', help='카메라별 윤곽 목표 (없으면 --keepe)'); ap.add_argument('--eta', type=float, default=0.1, help='세기를 조절하는 속도'); ap.add_argument('--mg', type=int, default=0, help='손실에서 빼는 패치 가장자리 화소'); ap.add_argument('--ema', type=float, default=0.0, help='가중치 이동 평균 (저장·평가에 쓴다)'); ap.add_argument('--clip', type=float, default=0.0, help='기울기 크기 상한')
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.manual_seed(0)
 prof = read_prof(a.prof)
-def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxm' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI (모두 gen_handheld.py), 나머지 = DSCF3615
+def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmr' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON (모두 gen_handheld.py), 나머지 = DSCF3615
 def load(n):
-    # x, o, gt 는 RGB float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
+    # x, o, t, gt 는 RGB float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
     src = os.path.join(a.ds, '%s.npz' % n); z = np.load(src); d = dict(n=float(z['n']))
-    for q, k in (('x', 'x'), ('o', 'o'), ('g', 'gt')):
+    for q, k in (('x', 'x'), ('o', 'o'), ('t', 't'), ('g', 'gt')):
         p = os.path.join(a.np, '%s_%s.npy' % (n, k))
         if not os.path.exists(p) or os.path.getmtime(p) < os.path.getmtime(src): os.makedirs(a.np, exist_ok=True); t = '%s.%d.npy' % (p, os.getpid()); np.save(t, z[k]); os.replace(t, p)
         d[q] = np.load(p, mmap_mode='r')
@@ -41,7 +47,7 @@ def load(n):
     return d
 def cut(d, y, x, h, w):   # 특징(5x5 평균)이 화면 전체에서 계산한 값과 같도록 2화소 넓게 자른 뒤 잘라낸다
     H, W = d['x'].shape[:2]; y0, x0, y1, x1 = max(0, y - 2), max(0, x - 2), min(H, y + h + 2), min(W, x + w + 2); s = (slice(y0, y1), slice(x0, x1)); t = (slice(y - y0, y - y0 + h), slice(x - x0, x - x0 + w))
-    f, sm, oo, xo = features(d['x'][s].astype(np.float32), d['o'][s].astype(np.float32), d['prof']); return f[t], sm[t], oo[t], xo[t], rgb2ycc(d['g'][s].astype(np.float32))[t]
+    f, sm, oo, xo = features(d['x'][s].astype(np.float32), d['o'][s].astype(np.float32), d['prof'], d['t'][s].astype(np.float32)); return f[t], sm[t], oo[t], xo[t], rgb2ycc(d['g'][s].astype(np.float32))[t]
 names = sorted(set(a.train.split(',') + a.val.split(','))); D = {}
 t0 = time.time()
 for n in names: D[n] = load(n)
@@ -58,13 +64,15 @@ for n in tr:   # 평가 크롭 밖의 패치. 화면이 바뀌는 곳(입력-정
     c = np.stack([yy, xx], 1); keep[n] = (c[ok], c[ok & (act >= np.percentile(act[ok], 80))] if act is not None else c[ok])
 print('kept', {n: len(v[0]) for n, v in keep.items()}, flush=True)
 net = Net()
-if a.init: net.load_state_dict(torch.load(a.init))
+if a.init:
+    sd = torch.load(a.init); w = sd['e0.0.weight']; sd['e0.0.weight'] = torch.cat([w, torch.zeros(w.shape[0], NF - w.shape[1], 3, 3)], 1)   # 특징이 적던 가중치에서 시작하면 새 특징의 가중치는 0
+    net.load_state_dict(sd)
 _K1 = torch.tensor([1, 4, 6, 4, 1], dtype=torch.float32) / 16   # static_eval.py 의 대역과 같은 B3 스플라인 a trous
 def _blur(y, st):
     k = torch.zeros(4 * st + 1); k[::st] = _K1; n = len(k)
     y = torch.nn.functional.conv2d(torch.nn.functional.pad(y, (n // 2, n // 2, 0, 0), mode='replicate'), k.view(1, 1, 1, n))
     return torch.nn.functional.conv2d(torch.nn.functional.pad(y, (0, 0, n // 2, n // 2), mode='replicate'), k.view(1, 1, n, 1))
-TF = {v.split(':')[0]: float(v.split(':')[1]) for v in a.tf.split(',') if v}
+TF, TE = ({v.split(':')[0]: float(v.split(':')[1]) for v in s.split(',') if v} for s in (a.tf, a.te))
 KS = {}; LA = {}   # (묶음, 부분, 대역) 별 유지율의 분자·분모 이동합, 지금 세기
 def keep_pen(z, g, x, sm, sel, w8, tag=''):
     # 디테일 유지 항 (루마, 대역 1 과 2, 가중 1 / kb2): -세기 x (결과 x 정답) / 화소 수. 세기는 유지율이 목표보다 낮으면 오르고 넘으면 내린다. 정답 신호의 크기는 (입력 x 정답)으로 잰다: 입력의 노이즈는 정답과 무관하므로 정답에 남은 노이즈나 정렬 흐려짐에 치우치지 않는다 (static_eval 의 keep 과 같은 정의).
@@ -78,7 +86,7 @@ def keep_pen(z, g, x, sm, sel, w8, tag=''):
         b3 = gy - _blur(gy, 4); lo, hi = [float(v) for v in a.faint.split(',')]; r = _blur((g[sel, :1] - gy + b3) ** 2, 4) / s ** 2; e_ = (r >= hi * hi).float(); f = (r >= lo * lo).float() - e_   # 대역 1..3 의 국소 에너지
         parts = [(a.keepw, a.keepe, e_), (a.keepf, a.keept, f)]
     for name, (kw, tgt, mk) in zip(('edge', 'faint'), parts):
-        if name == 'faint': tgt = TF.get(tag, tgt)
+        tgt = (TF if name == 'faint' else TE).get(tag, tgt)
         for j, (w, e, c) in enumerate(T):
             k = (tag, name, j + 1); u = KS.setdefault(k, [0.0, 1e-20]); u[0] = 0.99 * u[0] + float((c.detach() * mk)[m].sum()); u[1] = 0.99 * u[1] + float((e * mk)[m].sum())
             LA[k] = min(kw, max(0.0, LA.get(k, 0.0) + a.eta * kw * (tgt - max(-1.0, min(2.0, u[0] / u[1])))))
