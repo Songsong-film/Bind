@@ -6,10 +6,12 @@
 
 | 값 | 위치 | 비고 |
 |---|---|---|
-| 버전 | 저장소 루트 `VERSION` 파일 (예: `1.2.0`) | CMake, Inno Setup, .pkg, .deb, 플러그인 버전(OfxPlugin major/minor), Info.plist 에 모두 이 값이 들어감 |
+| 버전 | 저장소 루트 `VERSION` 파일 (예: `2.0.0`) | CMake, Inno Setup, .pkg, .deb, Info.plist 에 모두 이 값이 들어감. OFX 내부 버전(OfxPlugin)은 여기서 계산: major 는 1 고정, minor = 주 버전 x 100 + 부 버전 (2.0.0 이면 1.200) |
 | 플러그인 ID | `CMakeLists.txt` 의 `BIND_PLUGIN_ID` (기본 `com.bindofx.bind`) | OFX 플러그인 ID, macOS 번들 ID(`CFBundleIdentifier`), .pkg 식별자(`<ID>.pkg`)가 여기서 파생 |
 | OpenFX SDK 버전 | `.github/workflows/build.yml` 의 `OPENFX_REF` (현재 태그 `OFX_Release_1.5.1`) | 올릴 때는 이 값만 바꾸고 CI 가 통과하는지 확인 |
 
+> **OFX 내부 major 버전(`CMakeLists.txt` 의 `BIND_OFX_MAJOR`)은 1 로 둡니다.** OFX 규격은 저장된 프로젝트를 같은 major 버전의 플러그인으로 열도록 권하므로, 이 값을 올리면 이전 버전으로 저장한 프로젝트가 Bind 를 찾지 못할 수 있습니다.
+>
 > **플러그인 ID 는 한 번 배포한 뒤에는 바꾸지 마세요.** Resolve 는 ID 로 플러그인을 구분하므로, 바뀌면 기존 프로젝트/클립에 적용된 Bind 가 "다른 플러그인"이 되어 다시 적용해야 합니다. (v1.0.0 이 아직 외부에 배포되지 않았다면 지금이 바꿀 마지막 기회입니다.)
 
 ## 2. 새 버전 내기

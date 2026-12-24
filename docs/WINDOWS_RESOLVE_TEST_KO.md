@@ -4,13 +4,13 @@
 소요 시간 약 15분. 각 단계의 "확인"에 적힌 대로 되면 통과, 아니면 마지막의 **보낼 항목**을 보내 달라.
 
 ## 0. 준비
-- GitHub Actions 최신 실행의 `Bind-windows` 아티팩트(zip)를 받아 `Bind-Setup-1.2.0.exe` 를 꺼낸다.
+- GitHub Actions 최신 실행의 `Bind-windows` 아티팩트(zip)를 받아 `Bind-Setup-2.0.0.exe` 를 꺼낸다.
 - 테스트 클립: 노이즈가 눈에 띄는 영상 5초 이상(고 ISO 촬영분 권장). 프레임이 앞뒤로 있어야 시간 필터가 동작한다.
 - 이전 로그를 지워 두면 읽기 쉽다: `C:\Users\Public\Bind\bind.log` 삭제(없으면 무시).
 - 다빈치 리졸브는 **종료**해 둔다.
 
 ## 1. 설치
-1. `Bind-Setup-1.2.0.exe` 실행(관리자 권한). SmartScreen 경고가 뜨면 "추가 정보 → 실행"(서명되지 않은 빌드).
+1. `Bind-Setup-2.0.0.exe` 실행(관리자 권한). SmartScreen 경고가 뜨면 "추가 정보 → 실행"(서명되지 않은 빌드).
 2. 다음 파일이 있는지 확인:
    - `C:\Program Files\Common Files\OFX\Plugins\Bind.ofx.bundle\Contents\Win64\Bind.ofx`
    - 같은 폴더의 `BindProfiler.exe`

@@ -63,6 +63,9 @@ public:
   }
   // 동시에 다른 렌더(다른 프레임/노드)가 같은 GPU 를 쓰므로 남은 메모리의 절반만 한 번에 쓴다
   size_t maxAllocBytes() const override { size_t f = 0, t = 0; if (cudaMemGetInfo(&f, &t) != cudaSuccess) { cudaGetLastError(); return (size_t)1 << 30; } return f / 2; }
+  void upload(void* buf, size_t off, const float* src, size_t n) override {
+    cudaError_t e = cudaMemcpyAsync((float*)buf + off, src, n * sizeof(float), cudaMemcpyHostToDevice, st); if (e != cudaSuccess && firstErr == cudaSuccess) firstErr = e;
+  }
   void launch(int kid, int w, int h, KArgs& a, void* arena, void* sC, void* sF, void* dst) override {
     if (w <= 0 || h <= 0) return;
     a.i[I_W] = w; a.i[I_H] = h; dim3 b(16, 16), g((w + 15) / 16, (h + 15) / 16);
