@@ -6,6 +6,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <thread>
 using namespace nr;
 static const int W = 1024, H = 768, N = 61, kPeak = 41;
 static float level(int t) { return 0.010f + 0.010f * std::max(0.f, 1.f - std::abs(t - kPeak) / 20.f); }   // 노이즈 sigma: 0.010 -> 0.020 -> 0.010
@@ -29,14 +30,16 @@ int main() {
   const F a = frame(kPeak, 1), b = frame(kPeak + 1, 2); const ImgRef imgA = image(a), imgB = image(b);
   { NoiseSpot s; bool ok = find_noisiest_cpu(image(a), 0, &imgB, s); std::printf("pair: (%d,%d) sigma %.4f clean=%d temporal=%d\n", s.x1, s.y1, s.sigma, s.clean, s.temporal); check(ok && atSpot(s) && s.clean && s.temporal, "noisiest spot, not the texture"); }
   { NoiseSpot s; bool ok = find_noisiest_cpu(image(a), 0, &imgA, s); check(ok && atSpot(s) && !s.temporal, "duplicate neighbour falls back to the flat areas"); }
+  { NoiseSpot s, u, d; find_noisiest_cpu(imgA, 0, &imgB, s); const bool above = find_noisiest_cpu(imgA, 0, &imgB, u, s.sigma * 1.01f), below = find_noisiest_cpu(imgA, 0, &imgB, d, s.sigma * 0.99f);
+    check(!above && u.temporal && below && d.x1 == s.x1 && d.y1 == s.y1 && d.sigma == s.sigma, "floor only skips smaller spots"); }
   { NoiseSpot s; bool ok = find_noisiest_cpu(image(a), 0, nullptr, s); check(ok && atSpot(s) && !s.temporal, "single frame"); }
   { NoiseSpot s; F small((size_t)100 * 100 * 4, 0.5f); check(!find_noisiest_cpu(ImgRef{ small.data(), 1600, 0, 0, 100, 100 }, 0, nullptr, s), "too small frame is refused"); }
   { NoiseSpot s; F black((size_t)W * H * 4, 0.f); check(!find_noisiest_cpu(image(black), 0, nullptr, s), "noise-free frame is refused"); }
   // 클립 훑기: 프레임은 모두 돌려받아야 하고, 읽을 수 없는 프레임은 건너뛴다
-  { int live = 0; ScanHost h; h.release = [&](void* p) { delete (F*)p; --live; }; h.progress = [](int d, int t) { return d <= t; };
-    h.get = [&](double t, ImgRef& r, void*& p) { if (t == 20) return false; F* f = new F(frame((int)t, 100 + (int)t)); r = image(*f); p = f; ++live; return true; };
+  { int live = 0; bool sameThread = true; const std::thread::id me = std::this_thread::get_id(); ScanHost h; h.release = [&](void* p) { sameThread = sameThread && std::this_thread::get_id() == me; delete (F*)p; --live; }; h.progress = [](int d, int t) { return d <= t; };
+    h.get = [&](double t, ImgRef& r, void*& p) { sameThread = sameThread && std::this_thread::get_id() == me; if (t == 20) return false; F* f = new F(frame((int)t, 100 + (int)t)); r = image(*f); p = f; ++live; return true; };
     ScanResult r; bool ok = scan_noisiest(0, N - 1, 5, 0, h, r); std::printf("scan: frame %.0f (peak %d) spot (%d,%d) sigma %.4f, %d frames, live %d\n", r.time, kPeak, r.spot.x1, r.spot.y1, r.spot.sigma, r.scanned, live);
-    check(ok && std::abs(r.time - kPeak) <= 4 && atSpot(r.spot) && live == 0, "scan finds the noisiest frame and spot");
+    check(ok && std::abs(r.time - kPeak) <= 4 && atSpot(r.spot) && live == 0, "scan finds the noisiest frame and spot"); check(sameThread, "host functions are called on the caller's thread only");
     int calls = 0; h.progress = [&](int, int) { return ++calls < 3; }; ok = scan_noisiest(0, N - 1, 5, 0, h, r); check(!ok && r.cancelled && live == 0, "scan can be cancelled");
     { ScanHost g = h; int reads = 0; g.progress = [](int, int) { return true; }; g.get = [&](double t, ImgRef& q, void*& p) { if (++reads == 4) throw std::runtime_error("read"); return h.get(t, q, p); };
       bool thrown = false; try { scan_noisiest(0, N - 1, 5, 0, g, r); } catch (const std::exception&) { thrown = true; } check(thrown && live == 0, "frames are released when a read throws"); }
