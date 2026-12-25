@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <future>
+#include <memory>
 #include <set>
 namespace nr {
 constexpr const char* kScanReq = "/scan_req.txt", * kScanCancel = "/scan_cancel.txt", * kScanProg = "/scan_prog.txt", * kScanRes = "/scan_res.txt";
@@ -23,8 +25,9 @@ struct HeldFrame {
   const ScanHost& host; void* h = nullptr; ImgRef img;
   explicit HeldFrame(const ScanHost& o) : host(o) {}
   HeldFrame(const HeldFrame&) = delete; HeldFrame& operator=(const HeldFrame&) = delete;
-  ~HeldFrame() { if (h) host.release(h); }
-  bool get(double t) { return host.get(t, img, h); }
+  ~HeldFrame() { reset(); }
+  bool get(double t) { reset(); return host.get(t, img, h); }
+  void reset() { if (h) { void* p = h; h = nullptr; host.release(p); } }
 };
 struct ScanResult { double time = 0; NoiseSpot spot; int scanned = 0; bool cancelled = false; };
 constexpr int kScanFrames = 16, kScanRefine = 4;   // 고르게 훑는 프레임 수 / 가장 노이즈가 많은 프레임 주변을 더 보는 프레임 수
@@ -38,23 +41,32 @@ inline bool scan_noisiest(double first, double last, double cur, int gammaMode, 
   if (cur >= first && cur <= last) times.push_back(cur);
   std::sort(times.begin(), times.end()); times.erase(std::unique(times.begin(), times.end()), times.end());
   const double gap = n > 1 ? span / (n - 1) : 0.0; int total = (int)times.size() + (gap >= 2.0 ? kScanRefine : 0), done = 0;
-  auto visit = [&](double t) {
-    if (!seen.insert(t).second) return;
-    HeldFrame fa(host); if (!fa.get(t)) return; const ImgRef& a = fa.img;
-    NoiseSpot sp; bool ok = false;
-    for (double d : { 1.0, -1.0 }) {   // 다음 프레임이 복제 프레임이면(차이 0) 이전 프레임으로 확인한다
-      if (t + d < first || t + d > last) continue;
-      HeldFrame fb(host); if (!fb.get(t + d)) continue; const ImgRef& b = fb.img;
-      const bool same = b.x2 - b.x1 == a.x2 - a.x1 && b.y2 - b.y1 == a.y2 - a.y1;
-      if (same) ok = find_noisiest_cpu(a, gammaMode, &b, sp);
-      if (ok && sp.temporal) break;
-    }
-    if (!ok) ok = find_noisiest_cpu(a, gammaMode, nullptr, sp);
-    if (!ok) return;
-    ++out.scanned; auto rank = [](const NoiseSpot& s) { return (s.temporal ? 2 : 0) + (s.clean ? 1 : 0); };
-    if (!have || rank(sp) > rank(out.spot) || (rank(sp) == rank(out.spot) && sp.sigma > out.spot.sigma)) { have = true; out.spot = sp; out.time = t; }
+  // 한 프레임을 분석하는 동안 다음 프레임을 읽어 둔다. 호스트 함수(get, release)는 항상 이 함수를 부른 스레드에서만 부르고, 분석만 다른 스레드에서 한다.
+  struct Job { double t; HeldFrame a, b; double nbAt = 0; float floor = 0; NoiseSpot sp; std::future<bool> work; explicit Job(const ScanHost& h) : a(h), b(h) {} };   // work 가 먼저 사라져야(= 끝나기를 기다려야) 프레임을 돌려줄 수 있다
+  auto neighbour = [&](Job& j, double d) { return j.t + d >= first && j.t + d <= last && j.b.get(j.t + d) && j.b.img.x2 - j.b.img.x1 == j.a.img.x2 - j.a.img.x1 && j.b.img.y2 - j.b.img.y1 == j.a.img.y2 - j.a.img.y1; };
+  auto start = [&](double t) {
+    std::unique_ptr<Job> j; if (!seen.insert(t).second) return j;
+    j.reset(new Job(host)); j->t = t; if (!j->a.get(t)) { j.reset(); return j; }
+    for (double d : { 1.0, -1.0 }) if (neighbour(*j, d)) { j->nbAt = d; break; }
+    // 확인된 지점이 이미 있으면 그보다 노이즈가 많은 곳만 찾는다 (결과는 같고, 나머지 영역을 재지 않아 빠르다)
+    if (have && out.spot.clean && out.spot.temporal) j->floor = out.spot.sigma;
+    Job* q = j.get(); if (q->nbAt != 0) q->work = std::async(std::launch::async, [q, gammaMode] { return find_noisiest_cpu(q->a.img, gammaMode, &q->b.img, q->sp, q->floor); });
+    return j;
   };
-  auto run = [&](const std::vector<double>& ts) { for (double t : ts) { if (!host.progress(done, total)) { out.cancelled = true; return false; } visit(t); ++done; } return true; };
+  auto finish = [&](std::unique_ptr<Job> j) {
+    if (!j) return;
+    bool ok = j->work.valid() && j->work.get(); NoiseSpot& sp = j->sp;
+    if (j->nbAt == 1.0 && !sp.temporal && neighbour(*j, -1.0)) ok = find_noisiest_cpu(j->a.img, gammaMode, &j->b.img, sp, j->floor);   // 다음 프레임이 복제 프레임이면(차이 0) 이전 프레임으로 확인한다
+    if (!ok && j->floor <= 0.f) ok = find_noisiest_cpu(j->a.img, gammaMode, nullptr, sp);
+    ++out.scanned; if (!ok) return;
+    auto rank = [](const NoiseSpot& s) { return (s.temporal ? 2 : 0) + (s.clean ? 1 : 0); };
+    if (!have || rank(sp) > rank(out.spot) || (rank(sp) == rank(out.spot) && sp.sigma > out.spot.sigma)) { have = true; out.spot = sp; out.time = j->t; }
+  };
+  auto run = [&](const std::vector<double>& ts) {
+    std::unique_ptr<Job> prev;
+    for (double t : ts) { if (!host.progress(done, total)) { out.cancelled = true; return false; } std::unique_ptr<Job> next = start(t); finish(std::move(prev)); prev = std::move(next); ++done; }
+    finish(std::move(prev)); return true;
+  };
   if (!run(times)) return false;
   if (have && gap >= 2.0) { std::vector<double> r; for (double f : { -2.0 / 3, -1.0 / 3, 1.0 / 3, 2.0 / 3 }) { const double t = out.time + std::round(f * gap); if (t >= first && t <= last) r.push_back(t); }
     total = done + (int)r.size(); if (!run(r)) return false; }

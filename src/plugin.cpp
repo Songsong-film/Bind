@@ -320,21 +320,24 @@ static OfxStatus quickProfile(Inst* i, double t) {
 }
 static OfxStatus importProfile(Inst* i, bool quiet);
 // 프레임 t 를 세션 폴더에 내보낸다: 전체 프레임 + 앞뒤 R 장의 크롭(최대 1920x1080). center: 크롭의 중심 (위에서 아래 좌표, nullptr 이면 프레임 가운데)
-static bool export_session(Inst* i, double t, int R, const int* center, const std::string& dir, std::string& err, std::string& desc) {
-  Img c = fetch(i->src, t); if (!c.ok) { if (c.h) gEff->clipReleaseImage(c.h); err = "cannot read the frame"; return false; }
+// held: 이미 읽어 둔 프레임 (시간 오프셋 -> 이미지, 해제는 부른 쪽이 한다). 호스트가 같은 프레임을 다시 디코딩하지 않게 한다
+static bool export_session(Inst* i, double t, int R, const int* center, const std::string& dir, std::string& err, std::string& desc, const std::map<int, Img>& held = {}) {
+  auto get = [&](int k) { auto it = held.find(k); return it != held.end() ? it->second : fetch(i->src, t + k); };
+  auto release = [&](int k, const Img& m) { if (m.h && !held.count(k)) gEff->clipReleaseImage(m.h); };
+  Img c = get(0); if (!c.ok) { release(0, c); err = "cannot read the frame"; return false; }
   const int W = c.b[2] - c.b[0], H = c.b[3] - c.b[1], cw = std::min(W, 1920), ch = std::min(H, 1080);
   const int cx0 = std::max(0, std::min(W - cw, (center ? center[0] : W / 2) - cw / 2)), cy0 = std::max(0, std::min(H - ch, (center ? center[1] : H / 2) - ch / 2));   // 위에서 아래 좌표계의 미리보기 크롭
   bool ok = nr::write_rimg(dir + "/center.rimg", c.data, c.rb, c.b[0], c.b[1], c.b[0], c.b[1], c.b[2], c.b[3], err);
   std::string offs;
   for (int k = -R; k <= R && ok; ++k) {
     if (k == 0) continue;
-    Img n = fetch(i->src, t + k); if (!n.ok || n.b[2] - n.b[0] != W || n.b[3] - n.b[1] != H) { if (n.h) gEff->clipReleaseImage(n.h); continue; }
+    Img n = get(k); if (!n.ok || n.b[2] - n.b[0] != W || n.b[3] - n.b[1] != H) { release(k, n); continue; }
     // 이웃 프레임은 크롭 영역만 (OFX 좌표는 아래에서 위로)
     int rx1 = n.b[0] + cx0, rx2 = rx1 + cw, ry2 = n.b[3] - cy0, ry1 = ry2 - ch;
     if (nr::write_rimg(dir + "/n_" + std::to_string(k) + ".rimg", n.data, n.rb, n.b[0], n.b[1], rx1, ry1, rx2, ry2, err)) offs += (offs.empty() ? "" : " ") + std::to_string(k);
-    gEff->clipReleaseImage(n.h);
+    release(k, n);
   }
-  gEff->clipReleaseImage(c.h);
+  release(0, c);
   if (!ok) return false;
   nr::KV meta; meta["crop"] = std::to_string(cx0) + " " + std::to_string(cy0) + " " + std::to_string(cw) + " " + std::to_string(ch); meta["offsets"] = offs; meta["scan"] = "1"; nr::write_kv(dir + "/session.txt", meta);
   desc = "frame=" + std::to_string(W) + "x" + std::to_string(H) + " neighbour offsets=[" + offs + "]"; return true;
@@ -360,11 +363,11 @@ static void serve_scan(Inst* i, double t, int R, const std::string& dir) {
   try {
     if (!nr::scan_noisiest(r[0], r[1], t, gamma, host, sr)) err = sr.cancelled ? "cancelled" : "no readable frame of at least 128x128";
     else {
-      struct Held { std::vector<Img> v; ~Held() { for (auto& m : v) if (m.h) gEff->clipReleaseImage(m.h); } } im; im.v.reserve(5);   // 예외가 나도 이미지를 돌려준다
-      std::vector<nr::ImgRef> nbs; const Img c = fetch(i->src, sr.time); im.v.push_back(c); float sg[3][nr::kBands], cv[8]; nr::ProfileInfo info; std::vector<int> used; std::string desc; int mid[2] = { 0, 0 };
+      struct Held { std::map<int, Img> v; ~Held() { for (auto& m : v) if (m.second.h) gEff->clipReleaseImage(m.second.h); } } im;   // 예외가 나도 이미지를 돌려준다
+      std::vector<nr::ImgRef> nbs; const Img c = fetch(i->src, sr.time); im.v[0] = c; float sg[3][nr::kBands], cv[8]; nr::ProfileInfo info; std::vector<int> used; std::string desc; int mid[2] = { 0, 0 };
       if (!c.ok) err = "cannot read the frame";
       else {
-        for (int k : { -1, 1, -2, 2 }) { if (sr.time + k < r[0] || sr.time + k > r[1]) continue; Img n = fetch(i->src, sr.time + k); if (!n.h) continue; im.v.push_back(n);
+        for (int k : { -1, 1, -2, 2 }) { if (sr.time + k < r[0] || sr.time + k > r[1]) continue; Img n = fetch(i->src, sr.time + k); if (!n.h) continue; im.v[k] = n;
           if (n.ok && n.b[2] - n.b[0] == c.b[2] - c.b[0] && n.b[3] - n.b[1] == c.b[3] - c.b[1]) nbs.push_back(nr::ImgRef{ n.data, n.rb, n.b[0], n.b[1], n.b[2], n.b[3] }); }
         nr::keep_responsive();
         if (nr::analyze_spot_cpu(nr::ImgRef{ c.data, c.rb, c.b[0], c.b[1], c.b[2], c.b[3] }, gamma, sr.spot, sg, cv, err, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info)) {
@@ -376,7 +379,7 @@ static void serve_scan(Inst* i, double t, int R, const std::string& dir) {
           if (known) { res["frame"] = std::to_string((long long)std::llround(sr.time - r[0]) + 1); res["frames"] = std::to_string((long long)std::llround(r[1] - r[0]) + 1); }
           res["offset"] = std::to_string((long long)std::llround(sr.time - t)); res["scanned"] = std::to_string(sr.scanned);
         } }
-      if (err.empty() && export_session(i, sr.time, R, mid, dir, err, desc)) res["ok"] = "1";
+      if (err.empty() && export_session(i, sr.time, R, mid, dir, err, desc, im.v)) res["ok"] = "1";
     }
   } catch (const std::exception& e) { err = e.what(); }
   if (res["ok"] != "1") res["err"] = err.empty() ? "unknown error" : err;
