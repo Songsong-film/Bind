@@ -18,6 +18,14 @@ struct ScanHost {
   std::function<void(void* h)> release;
   std::function<bool(int done, int total)> progress;          // false 를 돌려주면 취소
 };
+// 읽은 프레임을 범위를 벗어날 때 돌려준다 (분석 중 예외가 나도 호스트 이미지가 새지 않는다)
+struct HeldFrame {
+  const ScanHost& host; void* h = nullptr; ImgRef img;
+  explicit HeldFrame(const ScanHost& o) : host(o) {}
+  HeldFrame(const HeldFrame&) = delete; HeldFrame& operator=(const HeldFrame&) = delete;
+  ~HeldFrame() { if (h) host.release(h); }
+  bool get(double t) { return host.get(t, img, h); }
+};
 struct ScanResult { double time = 0; NoiseSpot spot; int scanned = 0; bool cancelled = false; };
 constexpr int kScanFrames = 16, kScanRefine = 4;   // 고르게 훑는 프레임 수 / 가장 노이즈가 많은 프레임 주변을 더 보는 프레임 수
 
@@ -32,17 +40,17 @@ inline bool scan_noisiest(double first, double last, double cur, int gammaMode, 
   const double gap = n > 1 ? span / (n - 1) : 0.0; int total = (int)times.size() + (gap >= 2.0 ? kScanRefine : 0), done = 0;
   auto visit = [&](double t) {
     if (!seen.insert(t).second) return;
-    ImgRef a; void* ha = nullptr; if (!host.get(t, a, ha)) return;
+    HeldFrame fa(host); if (!fa.get(t)) return; const ImgRef& a = fa.img;
     NoiseSpot sp; bool ok = false;
     for (double d : { 1.0, -1.0 }) {   // 다음 프레임이 복제 프레임이면(차이 0) 이전 프레임으로 확인한다
       if (t + d < first || t + d > last) continue;
-      ImgRef b; void* hb = nullptr; if (!host.get(t + d, b, hb)) continue;
+      HeldFrame fb(host); if (!fb.get(t + d)) continue; const ImgRef& b = fb.img;
       const bool same = b.x2 - b.x1 == a.x2 - a.x1 && b.y2 - b.y1 == a.y2 - a.y1;
       if (same) ok = find_noisiest_cpu(a, gammaMode, &b, sp);
-      host.release(hb); if (ok && sp.temporal) break;
+      if (ok && sp.temporal) break;
     }
     if (!ok) ok = find_noisiest_cpu(a, gammaMode, nullptr, sp);
-    host.release(ha); if (!ok) return;
+    if (!ok) return;
     ++out.scanned; auto rank = [](const NoiseSpot& s) { return (s.temporal ? 2 : 0) + (s.clean ? 1 : 0); };
     if (!have || rank(sp) > rank(out.spot) || (rank(sp) == rank(out.spot) && sp.sigma > out.spot.sigma)) { have = true; out.spot = sp; out.time = t; }
   };

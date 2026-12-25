@@ -360,10 +360,11 @@ static void serve_scan(Inst* i, double t, int R, const std::string& dir) {
   try {
     if (!nr::scan_noisiest(r[0], r[1], t, gamma, host, sr)) err = sr.cancelled ? "cancelled" : "no readable frame of at least 128x128";
     else {
-      std::vector<Img> im; std::vector<nr::ImgRef> nbs; Img c = fetch(i->src, sr.time); float sg[3][nr::kBands], cv[8]; nr::ProfileInfo info; std::vector<int> used; std::string desc; int mid[2] = { 0, 0 };
+      struct Held { std::vector<Img> v; ~Held() { for (auto& m : v) if (m.h) gEff->clipReleaseImage(m.h); } } im; im.v.reserve(5);   // 예외가 나도 이미지를 돌려준다
+      std::vector<nr::ImgRef> nbs; const Img c = fetch(i->src, sr.time); im.v.push_back(c); float sg[3][nr::kBands], cv[8]; nr::ProfileInfo info; std::vector<int> used; std::string desc; int mid[2] = { 0, 0 };
       if (!c.ok) err = "cannot read the frame";
       else {
-        for (int k : { -1, 1, -2, 2 }) { if (sr.time + k < r[0] || sr.time + k > r[1]) continue; Img n = fetch(i->src, sr.time + k); if (!n.h) continue; im.push_back(n);
+        for (int k : { -1, 1, -2, 2 }) { if (sr.time + k < r[0] || sr.time + k > r[1]) continue; Img n = fetch(i->src, sr.time + k); if (!n.h) continue; im.v.push_back(n);
           if (n.ok && n.b[2] - n.b[0] == c.b[2] - c.b[0] && n.b[3] - n.b[1] == c.b[3] - c.b[1]) nbs.push_back(nr::ImgRef{ n.data, n.rb, n.b[0], n.b[1], n.b[2], n.b[3] }); }
         nr::keep_responsive();
         if (nr::analyze_spot_cpu(nr::ImgRef{ c.data, c.rb, c.b[0], c.b[1], c.b[2], c.b[3] }, gamma, sr.spot, sg, cv, err, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info)) {
@@ -375,8 +376,6 @@ static void serve_scan(Inst* i, double t, int R, const std::string& dir) {
           if (known) { res["frame"] = std::to_string((long long)std::llround(sr.time - r[0]) + 1); res["frames"] = std::to_string((long long)std::llround(r[1] - r[0]) + 1); }
           res["offset"] = std::to_string((long long)std::llround(sr.time - t)); res["scanned"] = std::to_string(sr.scanned);
         } }
-      for (auto& n : im) gEff->clipReleaseImage(n.h);
-      if (c.h) gEff->clipReleaseImage(c.h);
       if (err.empty() && export_session(i, sr.time, R, mid, dir, err, desc)) res["ok"] = "1";
     }
   } catch (const std::exception& e) { err = e.what(); }

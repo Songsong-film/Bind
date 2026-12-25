@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <stdexcept>
 using namespace nr;
 static const int W = 1024, H = 768, N = 61, kPeak = 41;
 static float level(int t) { return 0.010f + 0.010f * std::max(0.f, 1.f - std::abs(t - kPeak) / 20.f); }   // 노이즈 sigma: 0.010 -> 0.020 -> 0.010
@@ -37,6 +38,8 @@ int main() {
     ScanResult r; bool ok = scan_noisiest(0, N - 1, 5, 0, h, r); std::printf("scan: frame %.0f (peak %d) spot (%d,%d) sigma %.4f, %d frames, live %d\n", r.time, kPeak, r.spot.x1, r.spot.y1, r.spot.sigma, r.scanned, live);
     check(ok && std::abs(r.time - kPeak) <= 4 && atSpot(r.spot) && live == 0, "scan finds the noisiest frame and spot");
     int calls = 0; h.progress = [&](int, int) { return ++calls < 3; }; ok = scan_noisiest(0, N - 1, 5, 0, h, r); check(!ok && r.cancelled && live == 0, "scan can be cancelled");
+    { ScanHost g = h; int reads = 0; g.progress = [](int, int) { return true; }; g.get = [&](double t, ImgRef& q, void*& p) { if (++reads == 4) throw std::runtime_error("read"); return h.get(t, q, p); };
+      bool thrown = false; try { scan_noisiest(0, N - 1, 5, 0, g, r); } catch (const std::exception&) { thrown = true; } check(thrown && live == 0, "frames are released when a read throws"); }
     h.progress = [](int, int) { return true; }; h.get = [](double, ImgRef&, void*&) { return false; }; check(!scan_noisiest(0, N - 1, 5, 0, h, r) && !r.cancelled, "no readable frame"); }
   // 프로파일: 지점의 노이즈 양을 재고, 노이즈가 적은 밝은 곳의 양은 부풀리지 않는다
   { const F c = frame(kPeak - 1, 3); const ImgRef nb[2] = { image(c), image(b) }; NoiseSpot s; find_noisiest_cpu(image(a), 0, nb, s); float w[3][kBands], cw[8], sg[3][kBands], cv[8]; std::string e; ProfileInfo info;

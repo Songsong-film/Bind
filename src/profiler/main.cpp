@@ -293,7 +293,7 @@ int main(int argc, char** argv) {
     if (ImGui::CollapsingHeader("1. Noise Profile", ImGuiTreeNodeFlags_DefaultOpen)) {
       if (a.scanning) {
         char ov[64]; if (a.scanTotal > 0 && a.scanDone < a.scanTotal) std::snprintf(ov, sizeof ov, "Scanning clip: %d / %d", a.scanDone + 1, a.scanTotal); else std::snprintf(ov, sizeof ov, a.scanTotal > 0 ? "Analysing the noisiest spot..." : "Scanning clip...");
-        ImGui::ProgressBar(a.scanTotal > 0 ? (float)a.scanDone / a.scanTotal : 0.f, ImVec2(-90 * std::max(1.f, sx), 0), ov); ImGui::SameLine(); if (ImGui::Button("Stop")) cancel_scan(a);
+        ImGui::ProgressBar(a.scanTotal > 0 ? (float)a.scanDone / a.scanTotal : 0.f, ImVec2(-90 * std::max(1.f, sx), 0), ov); ImGui::SameLine(); if (ImGui::Button("Stop")) { cancel_scan(a); request_preview(a); }   // poll_scan 이 지운 미리보기 요청을 되살린다
       } else {
         if (ImGui::Button("Auto Profile (noisiest spot)")) start_scan(a);
         ImGui::SameLine(); if (ImGui::Button("Selected area")) run_profile(a, true);
