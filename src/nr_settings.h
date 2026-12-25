@@ -11,6 +11,7 @@ namespace nr {
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          tFar(0..12) 센터와 간격이 이보다 큰 "먼 프레임"은 모션 추정 없이, 움직임이 없는 곳에서만 평균 (0 = 모든 프레임 모션 추정). tFarS tFarR: 먼 프레임 조건
 //          twOfs twW 넓은 영역 일치 검사의 허용 거리와 폭 (노이즈 표준편차 배수), twW = 0: 끔
+//          tcD0 tcW tcMv 움직이는 곳의 색차 일치 검사, ncT ncW 공간 NLM 의 색차 검사 (tcW = 0, ncW = 0: 끔)
 //          tFrameW(0..2) 프레임별 노이즈 수준 가중의 지수 (1 = 역분산, 0 = 끔)
 //          subpel(0..4) 부드러운 소수점 모션의 반복 횟수 (0 = 끔), flCoarse flPool flRad flLam flIvC flSig flMin: 그 세부 값 (nr_types.h)
 //          light(σ 배수) 이웃 프레임과의 완만한 밝기 차이(조명 변화) 보정의 문턱, 0 = 끔. lightC: 색차 문턱
@@ -88,6 +89,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.mvGlob = (float)kv_d(kv, "mvGlob", 0.97); P.mvGlobZ = (float)kv_d(kv, "mvGlobZ", 4.0);
   // 넓은 영역 일치 검사: 3x3 패치는 노이즈보다 약한 무늬(손금, 옷 주름)가 어긋난 것을 노이즈로 본다. 12x12 px 를 칸별로 평균해 한 번 더 비교하고 어긋난 프레임은 덜 섞는다
   P.twOfs = (float)kv_d(kv, "twOfs", 6.0); P.twW = (float)kv_d(kv, "twW", 6.0);
+  // 색 번짐: 패치 거리는 대부분 루마라서, 밝기는 맞고 색만 어긋난 표본도 그대로 섞여 움직이는 색 경계가 번졌다. 색차는 따로 검사한다 (시간 필터는 움직이는 곳에서만)
+  P.tcD0 = (float)kv_d(kv, "tcD0", 8.0); P.tcW = (float)kv_d(kv, "tcW", 3.0); P.tcMv = (float)kv_d(kv, "tcMv", 0.25);
+  P.ncT = (float)kv_d(kv, "ncT", 2.0); P.ncW = (float)kv_d(kv, "ncW", 0.5);
   P.tFar = (int)kv_d(kv, "tFar", 4);
   P.tFarR = (float)kv_d(kv, "tFarR", 2.5);
   P.tFarS = (float)kv_d(kv, "tFarS", 0.1);

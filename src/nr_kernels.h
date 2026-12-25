@@ -497,7 +497,7 @@ NR_FN float nr_distSub(GP const float* cen, GP const float* nb, int px, int w, i
     }
     m *= (1.0f / 9.0f); for (int q = 0; q < 9; ++q) { float e = d[q] - lf * m; s += e * e; }
     D += (c == 0 ? 0.5f : 0.25f) * s * (1.0f / 9.0f) * (c == 0 ? inv0 : (c == 1 ? inv1 : inv2));
-    e4[c] = ctr + fo - nr_at(cen + c * px, w, h, x, y) - lf * m;
+    e4[c] = ctr + fo - nr_at(cen + c * px, w, h, x, y) - lf * m; e4[3 + c] = s * (1.0f / 9.0f) * (c == 0 ? inv0 : (c == 1 ? inv1 : inv2));
   }
   return D;
 }
@@ -538,7 +538,7 @@ NR_FN float nr_distFull(GP const float* cen, GP const float* nb, int px, int w, 
     for (int q = 0; q < 9; ++q) { float e = d[q][c] - lf * m[c]; s += e * e; }
     float wc = c == 0 ? 0.5f : 0.25f; float iv = c == 0 ? inv0 : (c == 1 ? inv1 : inv2);
     D += wc * s * (1.0f / 9.0f) * iv;
-    e4[c] = d[4][c] - lf * m[c];
+    e4[c] = d[4][c] - lf * m[c]; e4[3 + c] = s * (1.0f / 9.0f) * iv;
   }
   return D;
 }
@@ -749,7 +749,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   float scC = NR_CURVEC_AT(c0 * 0.57735027f), isC2 = 1.0f / (scC * scC);   /* chroma noise follows its own brightness curve */
   float inv0 = a.f[F_INV] * is2, inv1 = a.f[F_INV + 1] * isC2, inv2 = a.f[F_INV + 2] * isC2;
   float lf = a.f[F_LF], pen = a.f[F_PEN], invTau = a.f[F_INVTAU], amount = a.f[F_AMOUNT];
-  float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, w2 = 1.0f; int used = 0;
+  float acc0 = c0, acc1 = c1, acc2 = c2, ws = 1.0f, ws1 = 1.0f, ws2 = 1.0f, w2 = 1.0f; int used = 0;
   int bw = a.i[I_BW], bh = a.i[I_BH]; int useME = a.i[I_ME]; int useFB = a.i[I_MVP] > 0;
   int guideOff = a.i[I_TGD]; int useG = guideOff > 0;     /* guide matching: offsets are chosen on lightly blurred luma, so the choice barely depends on the noise of the averaged samples */
   GP const float* gcen = arena + guideOff;
@@ -815,7 +815,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     int pvx = fvx, pvy = fvy;
     if (useFB && !isFar) { GP const float* pr = arena + a.i[I_MVP] + (n * bw * bh + by0 * bw + bx0) * 2; pvx = (int)pr[0]; pvy = (int)pr[1]; }
     GP const float* mvn = arena + a.i[I_MVF] + n * bw * bh * 2;
-    float e[3]; int cx = pvx, cy = pvy, ux = pvx, uy = pvy;   /* ux, uy: offset of the averaged samples */
+    float e[6]; int cx = pvx, cy = pvy, ux = pvx, uy = pvy;   /* ux, uy: offset of the averaged samples. e: centre differences (3), patch distances per channel (3) */
     float D = nr_distFull(cen, nbn, px, w, h, x, y, pvx, pvy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e);
     float DG = 0.0f;                                     /* guide distance of the chosen offset */
     if (useG) DG = nr_distY(gcen, gnb, w, h, x, y, pvx, pvy, fo0, ginv0, lf);
@@ -841,11 +841,11 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
         if (dy < bestS) { bestS = dy; bx = cx + ox; by = cy + oy; }
       }
       if (bx != pvx || by != pvy) {
-        float e2[3]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+        float e2[6]; float D2 = nr_distFull(cen, nbn, px, w, h, x, y, bx, by, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e2) + pen * (float)((bx - cx) * (bx - cx) + (by - cy) * (by - cy));
         if (useG) {                                      /* the guide decided: take the searched offset only if it beats the default offset there */
           float dgs = nr_distY(gcen, gnb, w, h, x, y, bx, by, fo0, ginv0, lf);
-          if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; ux = bx; uy = by; }
-        } else if (D2 < D) { D = D2; e[0] = e2[0]; e[1] = e2[1]; e[2] = e2[2]; ux = bx; uy = by; }
+          if (dgs + a.f[F_TGBIAS] < DG) { DG = dgs; D = D2; for (int k = 0; k < 6; ++k) e[k] = e2[k]; ux = bx; uy = by; }
+        } else if (D2 < D) { D = D2; for (int k = 0; k < 6; ++k) e[k] = e2[k]; ux = bx; uy = by; }
       }
     }
     float vr = 1.0f, sx = (float)ux, sy = (float)uy;      /* sx, sy: offset of the averaged samples, sub-pixel */
@@ -860,9 +860,9 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
       }
       float rx = gx - floorf(gx + 0.5f), ry = gy - floorf(gy + 0.5f);
       if (fabsf(gx - (float)ux) <= 1.0f && fabsf(gy - (float)uy) <= 1.0f && fmaxf(fabsf(rx), fabsf(ry)) > a.f[F_FLMIN]) {
-        float e3[3], v3; float D3 = nr_distSub(cen, nbn, px, w, h, x, y, gx, gy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e3, &v3);
+        float e3[6], v3; float D3 = nr_distSub(cen, nbn, px, w, h, x, y, gx, gy, fo0, fo1, fo2, rinv0, rinv1, rinv2, lf, e3, &v3);
         if (useG) DG = nr_distYSub(gcen, gnb, w, h, x, y, gx, gy, fo0, ginv0, lf);
-        D = D3; e[0] = e3[0]; e[1] = e3[1]; e[2] = e3[2]; vr = v3; sx = gx; sy = gy;
+        D = D3; for (int k = 0; k < 6; ++k) e[k] = e3[k]; vr = v3; sx = gx; sy = gy;
       }
     }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
@@ -871,14 +871,26 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     if (!isFar && (n == refA || n == refB)) { int r = n == refA ? 0 : 1; selx[r] = ux; sely[r] = uy; if (wt > 0.3f) okm |= 1 << r; }
     float rel = info[(n + 1) * NR_INFO_STRIDE + 6];      /* noise power of this frame relative to the centre */
     wt *= info[(n + 1) * NR_INFO_STRIDE + 5];
-    acc0 += wt * (c0 + e[0]); acc1 += wt * (c1 + e[1]); acc2 += wt * (c2 + e[2]);
+    /* chroma: the distance D is mostly luma, so frames whose colours do not line up still got a full weight and moving colour edges bled. Each chroma channel
+       gets its own check. Only where the picture moves: on a still picture the frame-to-frame changes at colour edges are noise and codec errors that average out */
+    float wc1 = wt, wc2 = wt;
+    if (a.f[F_TCINV] > 0.0f) {
+      int mvg = fabsf(sx) > a.f[F_TCMV] || fabsf(sy) > a.f[F_TCMV] || (useG && DG > a.f[F_TGSKIP]);   /* this pixel moves, or its luma does not match */
+      if (!mvg && useME) {                               /* or a block around it does */
+        GP const float* mb = useFB ? arena + a.i[I_MVP] + n * bw * bh * 2 : mvn;
+        for (int q = 0; q < 4; ++q) { int k2 = (((q & 2) ? bya : by0) * bw + ((q & 1) ? bxa : bx0)) * 2; if (mb[k2] != 0.0f || mb[k2 + 1] != 0.0f) mvg = 1; }
+      }
+      if (mvg) { wc1 *= expf(-fmaxf(0.0f, e[4] - a.f[F_TCD0]) * a.f[F_TCINV]); wc2 *= expf(-fmaxf(0.0f, e[5] - a.f[F_TCD0]) * a.f[F_TCINV]); }
+    }
+    acc0 += wt * (c0 + e[0]); acc1 += wc1 * (c1 + e[1]); acc2 += wc2 * (c2 + e[2]); ws1 += wc1; ws2 += wc2;
     ws += wt; w2 += wt * wt * rel * vr;
   }
+  acc1 /= ws1; acc2 /= ws2;
   /* residual noise in units of the profile: the profile describes a typical frame, so the centre's own noise power is 1 / median(relative powers) (k_statfin) */
   float med = used > 0 ? info[5] : 1.0f;
   float g = sqrtf(w2 / med) / ws;
   GP float* out = arena + a.i[I_C];
-  out[i] = c0 + amount * (acc0 / ws - c0); out[px + i] = c1 + amount * (acc1 / ws - c1); out[2 * px + i] = c2 + amount * (acc2 / ws - c2);
+  out[i] = c0 + amount * (acc0 / ws - c0); out[px + i] = c1 + amount * (acc1 - c1); out[2 * px + i] = c2 + amount * (acc2 - c2);
   arena[a.i[I_G] + i] = 1.0f - amount * (1.0f - g);
   arena[a.i[I_M] + i] = used > 0 ? (ws - 1.0f) / (float)used : 0.0f;
 NR_END
@@ -968,7 +980,12 @@ NR_KERNEL(k_shrink) NR_BEGIN NR_GUARD
 NR_END
 
 /* ---- 6c) spatial non-local means guided by luma. 5x5 patches, search radius I_RAD. A = input group, B = output group, G = temporal gain.
-        weights come from luma patch distance normalised by the expected residual noise; all 3 channels use the same weights. */
+        weights come from luma patch distance normalised by the expected residual noise. The chroma weights also drop where the colour differs:
+        surfaces of equal brightness but different colour would bleed into each other. */
+/* mean of a pixel and its 4 neighbours */
+NR_FN float nr_cross(GP const float* p, int w, int h, int x, int y) {
+  return 0.2f * (nr_at(p, w, h, x, y) + nr_at(p, w, h, x - 1, y) + nr_at(p, w, h, x + 1, y) + nr_at(p, w, h, x, y - 1) + nr_at(p, w, h, x, y + 1));
+}
 NR_KERNEL(k_nlm) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, R = a.i[I_RAD];
   GP const float* T = arena + a.i[I_A];
@@ -979,7 +996,9 @@ NR_KERNEL(k_nlm) NR_BEGIN NR_GUARD
   float hh = a.f[F_NLMH] * (1.0f + 2.0f * gate);              /* textured: stricter patch matching */
   float cp[25];
   for (int j = 0; j < 5; ++j) for (int q = 0; q < 5; ++q) cp[j * 5 + q] = nr_at(T, w, h, x + q - 2, y + j - 2);
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, ws = 0.0f, wmax = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, ws = 0.0f, wmax = 0.0f, wsc = 0.0f, wmc = 0.0f;
+  float cW = a.f[F_NCW], scC = NR_CURVEC_AT(T[i] * 0.57735027f), g2 = 1.0f / fmaxf(g * g * scC * scC, 1e-12f), ic1 = a.f[F_INV + 1] * g2, ic2 = a.f[F_INV + 2] * g2;
+  float q1 = nr_cross(T + px, w, h, x, y), q2 = nr_cross(T + 2 * px, w, h, x, y);
   for (int dy = -R; dy <= R; ++dy) for (int dx = -R; dx <= R; ++dx) {
     if (dx == 0 && dy == 0) continue;
     float s = 0.0f;
@@ -992,15 +1011,21 @@ NR_KERNEL(k_nlm) NR_BEGIN NR_GUARD
       float dg = arena[a.i[I_GUIDE] + i] - arena[a.i[I_GUIDE] + j2]; float Dg = dg * dg * inv;
       wt *= expf(-fmaxf(0.0f, Dg - 2.0f * a.f[F_GD0 + ring - 1]) * a.f[F_GH]);
     }
-    acc0 += wt * T[j2]; acc1 += wt * T[px + j2]; acc2 += wt * T[2 * px + j2];
+    float wc = wt;
+    if (cW > 0.0f) {
+      float d1 = nr_cross(T + px, w, h, x + dx, y + dy) - q1, d2 = nr_cross(T + 2 * px, w, h, x + dx, y + dy) - q2;
+      wc *= expf(-fmaxf(0.0f, d1 * d1 * ic1 + d2 * d2 * ic2 - a.f[F_NCT]) * cW);
+    }
+    acc0 += wt * T[j2]; acc1 += wc * T[px + j2]; acc2 += wc * T[2 * px + j2]; wsc += wc; wmc = fmaxf(wmc, wc);
     ws += wt; wmax = fmaxf(wmax, wt);
   }
   float c0 = T[i], c1 = T[px + i], c2 = T[2 * px + i];
-  acc0 += wmax * c0; acc1 += wmax * c1; acc2 += wmax * c2; ws += wmax;
-  if (ws < 1e-12f) { acc0 = c0; acc1 = c1; acc2 = c2; ws = 1.0f; }
+  acc0 += wmax * c0; acc1 += wmc * c1; acc2 += wmc * c2; ws += wmax; wsc += wmc;
+  if (ws < 1e-12f) { acc0 = c0; ws = 1.0f; }
+  if (wsc < 1e-12f) { acc1 = c1; acc2 = c2; wsc = 1.0f; }
   GP float* O = arena + a.i[I_B];
   float ka = 1.0f - gate;                                      /* textured: apply less of the NLM result */
-  O[i] = c0 + ka * a.f[F_AMT] * (acc0 / ws - c0); O[px + i] = c1 + ka * a.f[F_AMT + 1] * (acc1 / ws - c1); O[2 * px + i] = c2 + ka * a.f[F_AMT + 2] * (acc2 / ws - c2);
+  O[i] = c0 + ka * a.f[F_AMT] * (acc0 / ws - c0); O[px + i] = c1 + ka * a.f[F_AMT + 1] * (acc1 / wsc - c1); O[2 * px + i] = c2 + ka * a.f[F_AMT + 2] * (acc2 / wsc - c2);
 NR_END
 
 /* ---- 7b) second pass (BM3D-style empirical Wiener): the first-pass result is the oracle. For each a-trous coefficient of the
