@@ -69,7 +69,8 @@ bool analyze_cpu(const ImgRef& hostImg, int gammaMode, float sigmaOut[3][kBands]
                  const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
 // 노이즈가 가장 많은 지점: 질감이 섞이지 않은 영역 중 루마 + 색차 노이즈 총량(sigma)이 가장 큰 곳 (이미지 좌표). nb: 이웃 프레임 1장(같은 크기)을 주면 질감이 아닌지 확인한다.
 struct NoiseSpot { int x1 = 0, y1 = 0, x2 = 0, y2 = 0; float sigma = 0; bool clean = false, temporal = false; };   // clean: 질감이 섞이지 않은 영역, temporal: 이웃 프레임과의 차이로 잰 값
-bool find_noisiest_cpu(const ImgRef& hostImg, int gammaMode, const ImgRef* nb, NoiseSpot& out);
+// floor > 0 (nb 필요): 질감이 섞이지 않고 이 값보다 큰 지점만 찾는다. 없으면 false 이고, out.temporal 은 이웃 프레임으로 확인을 마쳤는지(복제 프레임이 아닌지)를 알려 준다.
+bool find_noisiest_cpu(const ImgRef& hostImg, int gammaMode, const ImgRef* nb, NoiseSpot& out, float floor = 0.f);
 // 그 지점의 노이즈로 프로파일을 만든다. 다른 밝기의 노이즈 양은 프레임 전체에서 잰 값을 유지한다.
 bool analyze_spot_cpu(const ImgRef& hostImg, int gammaMode, const NoiseSpot& spot, float sigmaOut[3][kBands], float curveOut[8], std::string& err, std::vector<int>* usedBlocks = nullptr,
                       const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
