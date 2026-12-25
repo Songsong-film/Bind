@@ -5,6 +5,8 @@
 //  4) 곡선: 밝을수록 노이즈가 줄고 화면 대부분이 좁은 밝기에 몰린 영상(로그 촬영)에서 잰 곡선이 실제 비율과 맞아야 한다.
 //  5) 맞출 수 없는 움직임: 프레임마다 내용이 달라지는(빠르게 움직이며 모양이 변하는 손) 노이즈보다 약한 무늬가 이웃 프레임과 섞여 지워지지 않아야 한다(nr_distWide).
 //  6) 밝기가 같고 색만 다른 경계가 움직일 때 색이 번지지 않아야 한다(tcW, ncW: 색차 일치 검사).
+//  7) 6번을 화면 전체가 움직이는 장면에서: 노이즈 배율(k_stats)이 움직임을 노이즈로 세면 검사가 느슨해져 다시 번진다.
+//  8) 세밀한 모션(fine): 12 화소 띠마다 다르게 움직이는 장면은 16x16 블록 벡터로 맞출 수 없다. 켜면 오차가 줄어야 하고, 정지 장면은 그대로여야 한다.
 //  기준값(괄호 안은 기능을 껐을 때): 1) keep 0.894 (0.573), 17.7 dB (15.0)  3) 17.3 dB (12.2)  4) 비율 0.590, 실제 0.596 (이전 방식은 평평하게 나온다)
 //  사용: nr_motion_test   (실패하면 종료 코드 1)
 #include "../src/nr_api.h"
@@ -73,13 +75,20 @@ int main() {
     std::printf("untrackable motion: keep %.3f (off %.3f), gain %.2f dB (off %.2f)\n", keep(o1, clean), keep(o2, clean), 10 * std::log10(SD * SD / mse(o1, clean)), 10 * std::log10(SD * SD / mse(o2, clean)));
     check(keep(o1, clean) > keep(o2, clean) + 0.15 && mse(o1, clean) < mse(o2, clean), "faint patterns that do not line up are not averaged away");
   }
-  {   // 화면 가운데(약 1/8)에서만 뚜렷한 질감이 (3, 1) 화소씩 움직이고, 밝기(R+G+B)가 같은 두 색의 굵은 무늬가 프레임마다 다른 모양으로 바뀐다
+  for (int whole = 0; whole < 2; ++whole) {   // 화면 가운데(약 1/8)에서만 뚜렷한 질감이 (3, 1) 화소씩 움직이고, 밝기(R+G+B)가 같은 두 색의 굵은 무늬가 프레임마다 다른 모양으로 바뀐다
     auto col = [&](std::vector<float>& f, const Texture& tx) { for (int y = H / 2 - 80; y < H / 2 + 80; ++y) for (int x = W / 2 - 80; x < W / 2 + 80; ++x) { const float d = tx.at((float)x, (float)y) > 0.f ? 0.06f : -0.06f; float* q = &f[((size_t)y * W + x) * 4]; q[0] += d; q[2] -= d; } };
-    std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { Img f = make([&](int x, int y) { const int m = std::abs(x - W / 2) < 80 && std::abs(y - H / 2) < 80 ? t : 0; return BASE + 2.f * SD * tex.at(x - 3.f * m, y - 1.f * m); }); col(f, Texture(70 + t, 24.f, 30.f)); if (t == 0) clean = f; noise(f, 500 + t + K, flatSd); fr.push_back(f); }
-    KV nc = kv; nc["tcW"] = "0"; nc["ncW"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nc, o2)) return 1;
+    std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { Img f = make([&](int x, int y) { const int m = whole || (std::abs(x - W / 2) < 80 && std::abs(y - H / 2) < 80) ? t : 0; return BASE + 2.f * SD * tex.at(x - 3.f * m, y - 1.f * m); }); col(f, Texture(70 + t, 24.f, 30.f)); if (t == 0) clean = f; noise(f, 500 + t + K, flatSd); fr.push_back(f); }
+    KV nc = kv; nc["tcW"] = "0"; nc["ncW"] = "0"; KV on = kv; on["fine"] = nc["fine"] = "0"; Img o1, o2; if (!render(fr, on, o1) || !render(fr, nc, o2)) return 1;
     const double g1 = 10 * std::log10(SD * SD / mse(o1, clean)), g2 = 10 * std::log10(SD * SD / mse(o2, clean));
-    std::printf("moving colour edges of equal brightness: gain %.2f dB (off %.2f)\n", g1, g2);
+    std::printf("moving colour edges of equal brightness (%s moves): gain %.2f dB (off %.2f)\n", whole ? "the whole picture" : "the middle", g1, g2);
     check(g1 > g2 + 1.5, "colours that do not line up do not bleed");
+  }
+  for (int moving = 1; moving >= 0; --moving) {   // 12 화소 높이의 띠가 번갈아 좌우로 프레임당 2 화소씩 움직인다 / 정지
+    std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { Img f = make([&](int x, int y) { const int s = (y / 12) & 1 ? 1 : -1; return BASE + 2.f * SD * tex.at(x + 2.f * s * t * moving, (float)y); }); if (t == 0) clean = f; noise(f, 700 + t + K, flatSd); fr.push_back(f); }
+    KV nf = kv; nf["fine"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nf, o2)) return 1;
+    const double g1 = 10 * std::log10(SD * SD / mse(o1, clean)), g2 = 10 * std::log10(SD * SD / mse(o2, clean));
+    std::printf("fine motion, %s: gain %.2f dB (off %.2f), keep %.3f (off %.3f)\n", moving ? "thin strips" : "still", g1, g2, keep(o1, clean), keep(o2, clean));
+    if (moving) check(g1 > g2 + 1.0, "motion finer than a block is followed"); else check(std::fabs(g1 - g2) < 0.15, "a still scene is unchanged by fine motion");
   }
   W = 2048; H = 1152;   // 곡선은 128x128 블록 단위로 재므로 넓은 화면이 필요하다
   // 곡선: 화면의 3/4 는 밝기 0.16~0.24, 나머지는 0.24~0.42. 실제 노이즈는 밝기 0.1 에서 0.03, 0.45 에서 0.01 로 선형 감소

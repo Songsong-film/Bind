@@ -48,6 +48,9 @@ struct Params {
   float mvSkip;                  // > 0: 블록 모션 벡터가 0 이 아닌 곳은 원본 패치 거리가 노이즈 수준이어도 오프셋 탐색을 한다 (완만한 그라디언트가 움직인 경우)
   float tFarS;                   // > 0: 먼 프레임은 정지 화소에서만 (기준 프레임 쌍의 움직임 비율 <= tFarS, 기준 프레임 오프셋 0, 주변 2블록에 일치 모션 없음). 0 = 오프셋을 늘려 움직임도 따라간다
   float twOfs, twW;              // 넓은 영역(12x12 px) 일치 검사: 허용 거리(순수 노이즈 평균 + twOfs x 표준편차), 가중치가 줄어드는 폭(표준편차 배수). twW <= 0 = 끔
+  // 세밀한 모션(k_dense): 프레임마다 먼저 한 장씩 노이즈를 줄이고, 그 위에서 4x4 화소마다 움직임을 찾아 움직이는 곳의 시간 필터에 쓴다. 섞는 값은 원본 프레임
+  int fineMotion, dvIter, dvBands;   // 사용(0/1), 벡터를 다듬는 횟수, 먼저 줄이는 노이즈의 대역 수
+  float dvT, dvF, dvLam, dvLs, dvZero, dvAmt;   // 가중치 폭과 허용 불일치(노이즈 분산 단위), 이웃 벡터 쪽으로 당기는 세기(후보 비교 / 최소제곱), 0 이 아닌 벡터의 비용, 먼저 줄이는 노이즈 비율
   float tcD0, tcW, tcMv;         // 시간 필터의 색차 검사: 채널별 3x3 패치 거리의 허용값(순수 노이즈 = 2)과 가중치가 줄어드는 폭 (tcW <= 0 = 끔), 움직임으로 보는 최소 오프셋(px)
   float ncT, ncW;                // 공간 NLM 의 색차 검사: 허용하는 색 차이(남은 노이즈 분산 배수), 가중치 날카로움 (0 = 끔)
   float tFarR;                   // 먼 프레임 저주파 검사 배율 (1/4 해상도 3x3 거리 <= tFarR x 가장 가까운 프레임의 거리). 음수 = 가까운 프레임 정지 조건도 요구
@@ -128,6 +131,7 @@ inline int halo_for(const Params& P) {
   int h = P.view >= 4 && P.view < 8 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
   if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0) + (P.tGuide && P.twW > 0.f ? 5 : 0);   // 넓은 영역 검사(nr_distWide)는 화소에서 6px 까지 읽는다
     if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
+  if (P.fineMotion && P.radius > 0 && P.motionRange > 0) h += 2 * ((1 << P.dvBands) - 1) + (1 << (P.dvBands - 1)) + 24;   // 한 장씩 노이즈 줄이기(웨이블릿) + 세밀한 모션의 창과 전파
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)

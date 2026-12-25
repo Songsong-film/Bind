@@ -106,16 +106,25 @@ NR_END
 
 /* ---- 2) frame statistics: one thread per sample row. Partial sums of d and d^2 (frame - center) for the flicker/use decision, and two
         histograms of the temporal patch distance at the samples (zero offset): the raw 3x3 distance and the guide (once blurred luma) distance,
-        computed exactly like k_temporal does. They measure how far the real frame-to-frame distance runs from the noise model. */
+        computed exactly like k_temporal does. They measure how far the real frame-to-frame distance runs from the noise model.
+        Where the picture moves, the distance at the same position is motion, not noise (it used to drive the noise scale into its limit, which let
+        frames that do not line up through every match test). So a run of samples that differs beyond noise first looks for the shift of its
+        surroundings (NR_STB x NR_STB cells) and measures there. The shift is kept only when it is clearly better than none. */
 NR_FN int nr_hbin(float D) {
   int b = 0; float t = 0.0625f * 1.41421356f;     /* bin b: [0.0625 * 2^(b/2), 0.0625 * 2^((b+1)/2)), bin 0 also below, last bin also above */
   while (b < NR_HBINS - 1 && D >= t) { t *= 1.41421356f; ++b; }
   return b;
 }
+#define NR_STRUN 64     /* k_stats: px per run of samples that share one shift */
+#define NR_STB 8        /* block compared, in cells of 4 px (8 px above 2560 px picture width) */
+#define NR_STR 8        /* largest shift, in cells */
+#define NR_STS (NR_STB + 2 * NR_STR)
+#define NR_STN 128      /* pixels compared in the fine step (16 x 8) */
+#define NR_STKEEP 0.7f  /* a shift must bring the difference below this x that of no shift */
 NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
   int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
   float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
-  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; }
+  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS], ha[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; ha[k] = 0.0f; }
   const int hist = a.f[F_SCMAX] > 0.0f && (y & 1) == 0;   /* a quarter of the sample grid is plenty for a quantile (every 2nd row, every 2nd column) */
   int gy = a.i[I_SRC_C + 1] + y * stride;
   for (int ci = 0; ci < cols; ++ci) {
@@ -125,44 +134,92 @@ NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
     nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
     nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
     for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
-    if (hist && (ci & 1) == 0) {
-      float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
-      float yc9[9], yf9[9];                               /* luma of each frame on the centre 3x3: its own high-pass energy measures the frame's noise level */
-      for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
-        GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3, gy + j - 3); float u[3], w[3];
-        nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
-        nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
-        for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
-        if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
+  }
+  /* patch distances, in runs of NR_STRUN px (at most 16 samples) that share one shift */
+  int run = NR_STRUN / stride; run = run < 2 ? 2 : (run > 32 ? 32 : run & ~1);
+  int cell = a.i[I_SRC_C + 2] - a.i[I_SRC_C] > 2560 ? 8 : 4;   /* px */
+  for (int c0 = 0; hist && c0 < cols; c0 += run) {
+    int ox = 0, oy = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      int bin[16][4], n = 0, moved = 0;                   /* histogram bins of D, DG, ownC, ownF (-1 = not counted) */
+      for (int ci = c0; ci < cols && ci < c0 + run; ci += 2) {
+        int gx = a.i[I_SRC_C] + ci * stride;
+        float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
+        float yc9[9], yf9[9];                               /* luma of each frame on the centre 3x3: its own high-pass energy measures the frame's noise level */
+        for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
+          GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3 + ox, gy + j - 3 + oy); float u[3], w[3];
+          nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
+          nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
+          for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
+          if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
+        }
+        float dc = yc9[4]; float sc = NR_CURVE_AT(dc * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
+        float scC = NR_CURVEC_AT(dc * 0.57735027f), isC2 = 1.0f / (scC * scC);
+        float own, ownC, ownF;
+        {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
+          float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
+          float ec = 0.0f, ef = 0.0f; for (int k = 0; k < 9; ++k) { float e = yc9[k] - mc, q = yf9[k] - mf; ec += e * e; ef += q * q; }
+          own = (1.0f / 9.0f) * a.f[F_INV] * is2; ownC = ec * own; ownF = ef * own;
+        }
+        float D = 0.0f;
+        for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
+          float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
+          float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
+          D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * (ch == 0 ? is2 : isC2);
+        }
+        const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
+        float gd[9]; float gm = 0.0f;
+        for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
+          float acc = 0.0f; for (int jj = 0; jj < 5; ++jj) for (int ii = 0; ii < 5; ++ii) acc += k5[jj] * k5[ii] * dd[j + jj][i + ii][0];
+          gd[j * 3 + i] = acc; gm += acc;
+        }
+        gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
+        float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
+        int same = DG < a.f[F_FWDG];                        /* own noise only where both frames show the same content (no motion, no blur change) */
+        if (!same) moved = 1;
+        bin[n][0] = nr_hbin(D); bin[n][1] = nr_hbin(DG); bin[n][2] = same ? nr_hbin(ownC) : -1; bin[n][3] = same ? nr_hbin(ownF) : -1; ++n;
       }
-      float sc = NR_CURVE_AT(c[0] * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
-      float scC = NR_CURVEC_AT(c[0] * 0.57735027f), isC2 = 1.0f / (scC * scC);
-      float own, ownC, ownF;
-      {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
-        float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
-        float ec = 0.0f, ef = 0.0f; for (int k = 0; k < 9; ++k) { float e = yc9[k] - mc, q = yf9[k] - mf; ec += e * e; ef += q * q; }
-        own = (1.0f / 9.0f) * a.f[F_INV] * is2; ownC = ec * own; ownF = ef * own;
+      if (pass == 0) {
+        for (int k = 0; k < n; ++k) hg[bin[k][1]] += 1.0f;
+        if (moved) {                                      /* shift of the surroundings: cell means first, then single pixels; a brightness offset does not count */
+          int cx = a.i[I_SRC_C] + (c0 + n - 1) * stride, bx = 0, by = 0; float z = 0.0f, best = 1e30f;
+          float C[NR_STB * NR_STB], F[NR_STS * NR_STS];
+          for (int j = 0; j < NR_STS; ++j) for (int i = 0; i < NR_STS; ++i) {
+            int X = cx + (i - NR_STS / 2) * cell, Y = gy + (j - NR_STS / 2) * cell, u = i - NR_STR, w = j - NR_STR, in = u >= 0 && u < NR_STB && w >= 0 && w < NR_STB;
+            float t = 0.0f, tc = 0.0f;
+            for (int q = 0; q < 8; ++q) {                 /* 8 pixels of the cell */
+              int px = X + (q & 3) * cell / 4, py = Y + ((q >> 2) * 2 + (q & 1)) * cell / 4;
+              GP const float* pf = SRCF_PX(px, py); t += nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode);
+              if (in) { GP const float* pc = SRCC_PX(px, py); tc += nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
+            }
+            F[j * NR_STS + i] = t; if (in) C[w * NR_STB + u] = tc;
+          }
+          for (int sy = 0; sy <= 2 * NR_STR; ++sy) for (int sx = 0; sx <= 2 * NR_STR; ++sx) {
+            float e = 0.0f, m = 0.0f; for (int j = 0; j < NR_STB; ++j) for (int i = 0; i < NR_STB; ++i) { float d = F[(j + sy) * NR_STS + i + sx] - C[j * NR_STB + i]; e += d * d; m += d; }
+            e -= m * m * (1.0f / (float)(NR_STB * NR_STB));
+            if (sx == NR_STR && sy == NR_STR) z = e;
+            if (e < best) { best = e; bx = (sx - NR_STR) * cell; by = (sy - NR_STR) * cell; }
+          }
+          if (best > NR_STKEEP * z) { bx = 0; by = 0; }
+          int r = cell / 2 + 1, side = 2 * r + 1, sx0 = bx, sy0 = by; best = 1e30f; z = 0.0f;
+          float cp[NR_STN]; for (int k = 0; k < NR_STN; ++k) { GP const float* pc = SRCC_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1); cp[k] = nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
+          for (int q = -1; q < side * side; ++q) {        /* -1: no shift */
+            int sx = q < 0 ? 0 : sx0 + q % side - r, sy = q < 0 ? 0 : sy0 + q / side - r; float e = 0.0f, m = 0.0f;
+            for (int k = 0; k < NR_STN; ++k) { GP const float* pf = SRCF_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4 + sx, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1 + sy); float d = nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode) - cp[k]; e += d * d; m += d; }
+            e -= m * m * (1.0f / (float)NR_STN);
+            if (q < 0) z = e;
+            if (e < best) { best = e; bx = sx; by = sy; }
+          }
+          if (best < NR_STKEEP * z) { ox = bx; oy = by; }
+        }
+        if (ox != 0 || oy != 0) continue;
       }
-      float D = 0.0f;
-      for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
-        float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
-        float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
-        D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * (ch == 0 ? is2 : isC2);
-      }
-      const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
-      float gd[9]; float gm = 0.0f;
-      for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
-        float acc = 0.0f; for (int jj = 0; jj < 5; ++jj) for (int ii = 0; ii < 5; ++ii) acc += k5[jj] * k5[ii] * dd[j + jj][i + ii][0];
-        gd[j * 3 + i] = acc; gm += acc;
-      }
-      gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
-      float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
-      hr[nr_hbin(D)] += 1.0f; hg[nr_hbin(DG)] += 1.0f;
-      if (DG < a.f[F_FWDG]) { hc[nr_hbin(ownC)] += 1.0f; hf[nr_hbin(ownF)] += 1.0f; }   /* own noise only where both frames show the same content (no motion, no blur change) */
+      for (int k = 0; k < n; ++k) { hr[bin[k][0]] += 1.0f; ha[bin[k][1]] += 1.0f; if (bin[k][2] >= 0) { hc[bin[k][2]] += 1.0f; hf[bin[k][3]] += 1.0f; } }
+      break;
     }
   }
   GP float* o = arena + a.i[I_STAT] + y * NR_STATROW; for (int k = 0; k < 6; ++k) o[k] = s[k];
-  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; o[6 + 2 * NR_HBINS + k] = hc[k]; o[6 + 3 * NR_HBINS + k] = hf[k]; }
+  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; o[6 + 2 * NR_HBINS + k] = hc[k]; o[6 + 3 * NR_HBINS + k] = hf[k]; o[6 + 4 * NR_HBINS + k] = ha[k]; }
 NR_END
 
 /* quantile (25%) of a log-binned histogram, interpolated in the log domain */
@@ -178,12 +235,12 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
   int f = x + 1, rows = a.i[I_ROWS];
   GP const float* st = arena + a.i[I_STAT] + f * rows * NR_STATROW;
   float s1[3], s2[3]; for (int k = 0; k < 3; ++k) { s1[k] = 0.0f; s2[k] = 0.0f; }
-  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; }
+  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS], ha[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; ha[k] = 0.0f; }
   for (int r = 0; r < rows; ++r) {
     for (int k = 0; k < 3; ++k) { s1[k] += st[r * NR_STATROW + k]; s2[k] += st[r * NR_STATROW + 3 + k]; }
     for (int k = 0; k < NR_HBINS; ++k) {
       hr[k] += st[r * NR_STATROW + 6 + k]; hg[k] += st[r * NR_STATROW + 6 + NR_HBINS + k];
-      hc[k] += st[r * NR_STATROW + 6 + 2 * NR_HBINS + k]; hf[k] += st[r * NR_STATROW + 6 + 3 * NR_HBINS + k];
+      hc[k] += st[r * NR_STATROW + 6 + 2 * NR_HBINS + k]; hf[k] += st[r * NR_STATROW + 6 + 3 * NR_HBINS + k]; ha[k] += st[r * NR_STATROW + 6 + 4 * NR_HBINS + k];
     }
   }
   float n = (float)rows * (float)a.i[I_COLS], dg = 0.0f;
@@ -195,7 +252,7 @@ NR_KERNEL(k_statfin) NR_BEGIN NR_GUARD
   if (a.f[F_SCMAX] > 0.0f) {                              /* real footage: the frame-to-frame patch distance runs above the noise model (non-white, signal dependent noise, sub-pixel drift). The 25% quantile is set by the quiet (flat, static) pixels */
     float hn = 0.0f; for (int k = 0; k < NR_HBINS; ++k) hn += hr[k];
     if (hn > 0.0f) {
-      sr = nr_hq25(hr, hn) / a.f[F_TQ]; sg = nr_hq25(hg, hn) / a.f[F_TGQ];
+      sr = nr_hq25(hr, hn) / a.f[F_TQ]; sg = nr_hq25(ha, hn) / a.f[F_TGQ];
     }
     sr = sr < 1.0f ? 1.0f : (sr > a.f[F_SCMAX] ? a.f[F_SCMAX] : sr); sg = sg < 1.0f ? 1.0f : (sg > a.f[F_SCMAX] ? a.f[F_SCMAX] : sg);
   }
@@ -740,6 +797,67 @@ NR_KERNEL(k_mvpred) NR_BEGIN NR_GUARD
   o[0] = (float)ox; o[1] = (float)oy;
 NR_END
 
+/* ---- 4h) fine motion: a vector per 4x4 cell. 16x16 blocks cannot follow fingers, folds or hair, and the frames they misalign are either dropped (noise stays) or
+   averaged in (texture and colour smear). The search runs on frames that were denoised one by one, so neither the vectors nor the match test see much noise.
+   A = centre, B = neighbour (denoised luma), C = out (2 floats per cell), M = field of the previous round. I_FIRST:
+   0 = start: the best of the block vectors around the cell (I_MVF), its default vector (I_MVP), its smooth flow (I_FL, 0 = none) and zero.
+   1 = one round: vectors of the cells I_STEP away compete, then a least squares step to the sub-pixel optimum, both held to the neighbours' vectors (F_FLLAM). */
+NR_FN float nr_dcost(GP const float* c, GP const float* n, int w, int h, int X, int Y, float vx, float vy, float fo) {
+  float s = 0.0f; int ix = (int)floorf(vx + 0.5f), iy = (int)floorf(vy + 0.5f), whole = fabsf(vx - (float)ix) + fabsf(vy - (float)iy) < 1e-3f;
+  for (int j = 0; j < 8; ++j) for (int i = j & 1; i < 8; i += 2) {
+    int u = X + i - 2, t = Y + j - 2;
+    float d = (whole ? nr_at(n, w, h, u + ix, t + iy) : nr_bil(n, w, h, (float)u + vx, (float)t + vy)) + fo - nr_at(c, w, h, u, t); s += d * d;
+  }
+  return s * (1.0f / 32.0f);
+}
+NR_KERNEL(k_dense) NR_BEGIN NR_GUARD
+  int w = a.i[I_EW], h = a.i[I_EH], cw = a.i[I_W], ch = a.i[I_H], X = x * NR_DVC, Y = y * NR_DVC;
+  GP const float* c = arena + a.i[I_A]; GP const float* n = arena + a.i[I_B]; GP float* o = arena + a.i[I_C] + (y * cw + x) * 2;
+  float fo = arena[a.i[I_INFO] + a.i[I_NBIDX] * NR_INFO_STRIDE + 1], sc = NR_CURVE_AT(nr_at(c, w, h, X + 2, Y + 2) * 0.57735027f), iv = a.f[F_INV] / (sc * sc);
+  if (a.i[I_FIRST] == 0) {
+    int bw = a.i[I_BW], bh = a.i[I_BH], bx = X >> 4, by = Y >> 4, bxa = nr_clampi(bx + ((X & 15) < 8 ? -1 : 1), 0, bw - 1), bya = nr_clampi(by + ((Y & 15) < 8 ? -1 : 1), 0, bh - 1);
+    float best = 1e30f, bvx = 0.0f, bvy = 0.0f; bx = nr_clampi(bx, 0, bw - 1); by = nr_clampi(by, 0, bh - 1);
+    for (int q = 0; q < 10; ++q) {
+      float vx = 0.0f, vy = 0.0f;
+      if (q > 0) {
+        int k = ((q & 2) ? bya : by) * bw + ((q & 1) ? bxa : bx); GP const float* v;
+        if (q < 5) v = arena + a.i[I_MVF] + k * 2; else if (q < 9) { if (a.i[I_FL] <= 0) continue; v = arena + a.i[I_FL] + k * 4; } else { if (a.i[I_MVP] <= 0) continue; v = arena + a.i[I_MVP] + (by * bw + bx) * 2; }
+        vx = v[0]; vy = v[1];
+      }
+      float e = nr_dcost(c, n, w, h, X, Y, vx, vy, fo) * iv + (q > 0 ? a.f[F_MEZERO] : 0.0f);
+      if (e < best) { best = e; bvx = vx; bvy = vy; }
+    }
+    o[0] = bvx; o[1] = bvy; return;
+  }
+  GP const float* m = arena + a.i[I_M]; int st = a.i[I_STEP]; float cx[9], cy[9], ax = 0.0f, ay = 0.0f, lam = a.f[F_FLLAM], best = 1e30f, vx = 0.0f, vy = 0.0f;
+  for (int q = 0; q < 9; ++q) { int k = (nr_clampi(y + (q / 3 - 1) * st, 0, ch - 1) * cw + nr_clampi(x + (q % 3 - 1) * st, 0, cw - 1)) * 2; cx[q] = m[k]; cy[q] = m[k + 1]; }
+  for (int q = 0; q < 9; ++q) {                           /* the centre of the 9 vectors that disturbs the least: a vector median */
+    float d = 0.0f; for (int k = 0; k < 9; ++k) d += fabsf(cx[q] - cx[k]) + fabsf(cy[q] - cy[k]);
+    if (d < best) { best = d; ax = cx[q]; ay = cy[q]; }
+  }
+  best = 1e30f;
+  for (int q = 0; q < 9; ++q) {
+    int dup = 0; for (int k = 0; k < q; ++k) if (fabsf(cx[k] - cx[q]) + fabsf(cy[k] - cy[q]) < 0.02f) dup = 1;
+    if (dup) continue;
+    float e = nr_dcost(c, n, w, h, X, Y, cx[q], cy[q], fo) * iv + lam * fminf(fabsf(cx[q] - ax) + fabsf(cy[q] - ay), 4.0f);
+    if (e < best) { best = e; vx = cx[q]; vy = cy[q]; }
+  }
+  float xx = 0.0f, xy = 0.0f, yy = 0.0f, xd = 0.0f, yd = 0.0f;
+  for (int j = 0; j < 8; ++j) for (int i = j & 1; i < 8; i += 2) {
+    int u = X + i - 2, t = Y + j - 2; float U = (float)u + vx, T = (float)t + vy;
+    float gx = 0.25f * (nr_at(c, w, h, u + 1, t) - nr_at(c, w, h, u - 1, t) + nr_bil(n, w, h, U + 1.0f, T) - nr_bil(n, w, h, U - 1.0f, T));
+    float gy = 0.25f * (nr_at(c, w, h, u, t + 1) - nr_at(c, w, h, u, t - 1) + nr_bil(n, w, h, U, T + 1.0f) - nr_bil(n, w, h, U, T - 1.0f));
+    float d = nr_bil(n, w, h, U, T) + fo - nr_at(c, w, h, u, t); xx += gx * gx; xy += gx * gy; yy += gy * gy; xd += gx * d; yd += gy * d;
+  }
+  float s = iv * (1.0f / 32.0f), ls = a.f[F_FLSTEP]; xx = xx * s + ls; yy = yy * s + ls; xy *= s; xd = xd * s + ls * (vx - ax); yd = yd * s + ls * (vy - ay);
+  float det = xx * yy - xy * xy, px = -(yy * xd - xy * yd) / det, py = -(xx * yd - xy * xd) / det, g = fmaxf(fabsf(px), fabsf(py));
+  if (g > 1.0f) { px /= g; py /= g; }
+  px += vx; py += vy;
+  float e = nr_dcost(c, n, w, h, X, Y, px, py, fo) * iv + lam * fminf(fabsf(px - ax) + fabsf(py - ay), 4.0f);
+  if (e < best) { vx = px; vy = py; }
+  o[0] = vx; o[1] = vy;
+NR_END
+
 NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, nN = a.i[I_NN], S = a.i[I_SEARCH];
   GP const float* cen = arena + a.i[I_A]; GP const float* nb = arena + a.i[I_NB]; GP const float* info = arena + a.i[I_INFO];
@@ -810,6 +928,46 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD
     /* measured noise scale of this frame pair: distances are divided by it, so thresholds and weights follow the real frame-to-frame noise */
     float iR = 1.0f / info[(n + 1) * NR_INFO_STRIDE], iGd = 1.0f / info[(n + 1) * NR_INFO_STRIDE + 4];
     float rinv0 = inv0 * iR, rinv1 = inv1 * iR, rinv2 = inv2 * iR, ginv0 = inv0 * iGd, yinv0 = useG ? ginv0 : rinv0;
+    if (a.i[I_PR] > 0 && !isFar) {                        /* fine motion (k_dense): where the picture moves, this frame is matched and weighted on the denoised frames instead */
+      int cw = (w + NR_DVC - 1) / NR_DVC, chh = (h + NR_DVC - 1) / NR_DVC; GP const float* dv = arena + a.i[I_DV] + n * cw * chh * 2;
+      GP const float* pc = arena + a.i[I_PR]; GP const float* pn = pc + (n + 1) * 3 * px;
+      GP const float* own = dv + (nr_clampi(y / NR_DVC, 0, chh - 1) * cw + nr_clampi(x / NR_DVC, 0, cw - 1)) * 2;
+      float qx = ((float)x + 0.5f) / (float)NR_DVC - 0.5f, qy = ((float)y + 0.5f) / (float)NR_DVC - 0.5f; int lx = (int)floorf(qx), ly = (int)floorf(qy); float tx = qx - (float)lx, ty = qy - (float)ly, gx = 0.0f, gy = 0.0f;
+      for (int q = 0; q < 4; ++q) {
+        GP const float* z = dv + (nr_clampi(ly + (q >> 1), 0, chh - 1) * cw + nr_clampi(lx + (q & 1), 0, cw - 1)) * 2; float t = ((q & 1) ? tx : 1.0f - tx) * ((q >> 1) ? ty : 1.0f - ty);
+        if (fabsf(z[0] - own[0]) > 1.0f || fabsf(z[1] - own[1]) > 1.0f) z = own;
+        gx += t * z[0]; gy += t * z[1];
+      }
+      int mvg = fabsf(gx) > a.f[F_TCMV] || fabsf(gy) > a.f[F_TCMV];
+      if (!mvg && useME) { GP const float* mb = useFB ? arena + a.i[I_MVP] + n * bw * bh * 2 : arena + a.i[I_MVF] + n * bw * bh * 2;
+        for (int q = 0; q < 4; ++q) { int k2 = (((q & 2) ? bya : by0) * bw + ((q & 1) ? bxa : bx0)) * 2; if (mb[k2] != 0.0f || mb[k2 + 1] != 0.0f) mvg = 1; } }
+      if (mvg) {
+        const float g5[3] = { 1.0f, 0.8007f, 0.4111f };   /* Gaussian, sigma 1.5 */
+        float E[3], sw = 0.0f; E[0] = 0.0f; E[1] = 0.0f; E[2] = 0.0f;
+        int ix = (int)floorf(gx), iy = (int)floorf(gy); float fx = gx - (float)ix, fy = gy - (float)iy;
+        for (int j = -2; j <= 2; ++j) for (int q = -2; q <= 2; ++q) {
+          int k00 = nr_clampi(y + j + iy, 0, h - 1) * w, k01 = nr_clampi(y + j + iy + 1, 0, h - 1) * w, u0 = nr_clampi(x + q + ix, 0, w - 1), u1 = nr_clampi(x + q + ix + 1, 0, w - 1), kc = nr_clampi(y + j, 0, h - 1) * w + nr_clampi(x + q, 0, w - 1);
+          float g = g5[NR_IABS(j)] * g5[NR_IABS(q)]; sw += g;
+          for (int k = 0; k < 3; ++k) {
+            GP const float* p = pn + k * px; float d = (1.0f - fy) * ((1.0f - fx) * p[k00 + u0] + fx * p[k00 + u1]) + fy * ((1.0f - fx) * p[k01 + u0] + fx * p[k01 + u1]) + (k == 0 ? fo0 : (k == 1 ? fo1 : fo2)) - pc[k * px + kc];
+            E[k] += g * d * d;
+          }
+        }
+        float s3[3], vr = 1.0f;
+        if (fmaxf(fabsf(gx - floorf(gx + 0.5f)), fabsf(gy - floorf(gy + 0.5f))) > a.f[F_FLMIN]) {
+          float kx[6], ky[6], sx2 = 0.0f, sy2 = 0.0f; nr_lanc6(fx, kx); nr_lanc6(fy, ky);
+          for (int k = 0; k < 6; ++k) { sx2 += kx[k] * kx[k]; sy2 += ky[k] * ky[k]; }
+          vr = sx2 * sy2;
+          for (int k = 0; k < 3; ++k) { float v = 0.0f; for (int j = 0; j < 6; ++j) { float r = 0.0f; for (int q = 0; q < 6; ++q) r += kx[q] * nr_at(nbn + k * px, w, h, x + ix + q - 2, y + iy + j - 2); v += ky[j] * r; } s3[k] = v; }
+        } else { int rx = (int)floorf(gx + 0.5f), ry = (int)floorf(gy + 0.5f); for (int k = 0; k < 3; ++k) s3[k] = nr_at(nbn + k * px, w, h, x + rx, y + ry); }
+        float fwn = info[(n + 1) * NR_INFO_STRIDE + 5], rl = info[(n + 1) * NR_INFO_STRIDE + 6], wk[3];
+        for (int k = 0; k < 3; ++k) { float t = 1.0f + fmaxf(0.0f, E[k] / sw * (k == 0 ? inv0 : (k == 1 ? inv1 : inv2)) - a.f[F_DVF]) / a.f[F_DVT]; wk[k] = fwn / (t * t); }
+        if (useG && a.f[F_TWINVT] > 0.0f && wk[0] > 0.02f) wk[0] *= expf(-fmaxf(0.0f, nr_distWide(gcen, gnb, w, h, x, y, gx, gy, fo0, ginv0, lf) - a.f[F_TWD0]) * a.f[F_TWINVT]);   /* patterns fainter than the noise that do not line up */
+        acc0 += wk[0] * (s3[0] + fo0); acc1 += wk[1] * (s3[1] + fo1); acc2 += wk[2] * (s3[2] + fo2); ws += wk[0]; ws1 += wk[1]; ws2 += wk[2]; w2 += wk[0] * wk[0] * rl * vr;
+        if (n == refA || n == refB) { int r = n == refA ? 0 : 1; selx[r] = (int)floorf(gx + 0.5f); sely[r] = (int)floorf(gy + 0.5f); if (selx[r] == 0 && sely[r] == 0) selx[r] = 1; }   /* moving: no far frames here */
+        continue;
+      }
+    }
     /* default vector: zero, or (fb) the motion that forward and backward search agree on around this block. Samples along it are
        averaged without a search unless the patch disagrees, like zero in a static shot; any other vector must beat it by the bias */
     int pvx = fvx, pvy = fvy;
@@ -956,9 +1114,9 @@ NR_END
         brightness plane: I_L (blurred luma), structure: I_S */
 NR_KERNEL(k_shrink) NR_BEGIN NR_GUARD
   int w = a.i[I_EW], h = a.i[I_EH], px = w * h, i = y * w + x, rad = a.i[I_RAD];
-  float g = arena[a.i[I_G] + i];
+  float g = a.i[I_G] > 0 ? arena[a.i[I_G] + i] : 1.0f;   /* 0: a single frame */
   float sc = NR_CURVE_AT(arena[a.i[I_L] + i] * 0.57735027f), scC = NR_CURVEC_AT(arena[a.i[I_L] + i] * 0.57735027f);
-  float gate = a.f[F_DETAIL] * arena[a.i[I_S] + i];
+  float gate = a.i[I_S] > 0 ? a.f[F_DETAIL] * arena[a.i[I_S] + i] : 0.0f;
   for (int c = 0; c < 3; ++c) {
     GP const float* D = arena + a.i[I_A] + c * px;
     float E = 0.0f; int n = 0;
