@@ -67,4 +67,10 @@ std::unique_ptr<Backend> make_metal_backend(void* mtlCommandQueue, std::string& 
 struct ProfileInfo { bool temporal = false; int blocks = 0; float spatialTotal = 0, temporalTotal = 0; float curveC[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; };   // curveC: 색차 노이즈의 밝기 곡선 (0 = 없음)
 bool analyze_cpu(const ImgRef& hostImg, int gammaMode, float sigmaOut[3][kBands], float curveOut[8], std::string& err, const int* roi = nullptr, std::vector<int>* usedBlocks = nullptr,
                  const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
+// 노이즈가 가장 많은 지점: 질감이 섞이지 않은 영역 중 루마 + 색차 노이즈 총량(sigma)이 가장 큰 곳 (이미지 좌표). nb: 이웃 프레임 1장(같은 크기)을 주면 질감이 아닌지 확인한다.
+struct NoiseSpot { int x1 = 0, y1 = 0, x2 = 0, y2 = 0; float sigma = 0; bool clean = false, temporal = false; };   // clean: 질감이 섞이지 않은 영역, temporal: 이웃 프레임과의 차이로 잰 값
+bool find_noisiest_cpu(const ImgRef& hostImg, int gammaMode, const ImgRef* nb, NoiseSpot& out);
+// 그 지점의 노이즈로 프로파일을 만든다. 다른 밝기의 노이즈 양은 프레임 전체에서 잰 값을 유지한다.
+bool analyze_spot_cpu(const ImgRef& hostImg, int gammaMode, const NoiseSpot& spot, float sigmaOut[3][kBands], float curveOut[8], std::string& err, std::vector<int>* usedBlocks = nullptr,
+                      const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
 }

@@ -18,6 +18,7 @@
 #include "nr_api.h"
 #include "nr_settings.h"
 #include "rimg.h"
+#include "nr_scan.h"
 #include "platform_proc.h"
 #include "bind_config.h"
 #include <map>
@@ -318,6 +319,71 @@ static OfxStatus quickProfile(Inst* i, double t) {
   return kOfxStatOK;
 }
 static OfxStatus importProfile(Inst* i, bool quiet);
+// 프레임 t 를 세션 폴더에 내보낸다: 전체 프레임 + 앞뒤 R 장의 크롭(최대 1920x1080). center: 크롭의 중심 (위에서 아래 좌표, nullptr 이면 프레임 가운데)
+static bool export_session(Inst* i, double t, int R, const int* center, const std::string& dir, std::string& err, std::string& desc) {
+  Img c = fetch(i->src, t); if (!c.ok) { if (c.h) gEff->clipReleaseImage(c.h); err = "cannot read the frame"; return false; }
+  const int W = c.b[2] - c.b[0], H = c.b[3] - c.b[1], cw = std::min(W, 1920), ch = std::min(H, 1080);
+  const int cx0 = std::max(0, std::min(W - cw, (center ? center[0] : W / 2) - cw / 2)), cy0 = std::max(0, std::min(H - ch, (center ? center[1] : H / 2) - ch / 2));   // 위에서 아래 좌표계의 미리보기 크롭
+  bool ok = nr::write_rimg(dir + "/center.rimg", c.data, c.rb, c.b[0], c.b[1], c.b[0], c.b[1], c.b[2], c.b[3], err);
+  std::string offs;
+  for (int k = -R; k <= R && ok; ++k) {
+    if (k == 0) continue;
+    Img n = fetch(i->src, t + k); if (!n.ok || n.b[2] - n.b[0] != W || n.b[3] - n.b[1] != H) { if (n.h) gEff->clipReleaseImage(n.h); continue; }
+    // 이웃 프레임은 크롭 영역만 (OFX 좌표는 아래에서 위로)
+    int rx1 = n.b[0] + cx0, rx2 = rx1 + cw, ry2 = n.b[3] - cy0, ry1 = ry2 - ch;
+    if (nr::write_rimg(dir + "/n_" + std::to_string(k) + ".rimg", n.data, n.rb, n.b[0], n.b[1], rx1, ry1, rx2, ry2, err)) offs += (offs.empty() ? "" : " ") + std::to_string(k);
+    gEff->clipReleaseImage(n.h);
+  }
+  gEff->clipReleaseImage(c.h);
+  if (!ok) return false;
+  nr::KV meta; meta["crop"] = std::to_string(cx0) + " " + std::to_string(cy0) + " " + std::to_string(cw) + " " + std::to_string(ch); meta["offsets"] = offs; meta["scan"] = "1"; nr::write_kv(dir + "/session.txt", meta);
+  desc = "frame=" + std::to_string(W) + "x" + std::to_string(H) + " neighbour offsets=[" + offs + "]"; return true;
+}
+// 훑을 클립 범위. 호스트가 범위를 알려 주지 않거나 현재 시간이 들어 있지 않으면 현재 프레임 앞뒤 48 프레임 (읽을 수 없는 프레임은 건너뛴다)
+static bool clip_range(Inst* i, double t, double r[2]) {   // false: 범위를 모름
+  OfxPropertySetHandle cp = nullptr; r[0] = r[1] = 0;
+  const bool ok = gEff->clipGetPropertySet(i->src, &cp) == kOfxStatOK && cp && gProp->propGetDouble(cp, kOfxImageEffectPropFrameRange, 0, &r[0]) == kOfxStatOK && gProp->propGetDouble(cp, kOfxImageEffectPropFrameRange, 1, &r[1]) == kOfxStatOK;
+  if (!ok || !(r[1] > r[0]) || !(r[1] - r[0] < 1e6) || t < r[0] || t > r[1]) { nr_log("scan: no usable clip range from the host (" + std::to_string(r[0]) + ".." + std::to_string(r[1]) + ")"); r[0] = t - 48; r[1] = t + 48; return false; }
+  return true;
+}
+// 프로파일러 창의 Auto Profile 요청: 클립에서 노이즈가 가장 많은 프레임과 지점을 찾아 그 지점을 분석하고, 그 프레임을 창에 보낸다 (nr_scan.h)
+static void serve_scan(Inst* i, double t, int R, const std::string& dir) {
+  nr::KV req; if (!nr::file_exists(dir + nr::kScanReq) || !nr::read_msg(dir + nr::kScanReq, req)) return;
+  nr::remove_file(dir + nr::kScanReq); const std::string id = req["id"]; const int gamma = (int)nr::kv_d(req, "gamma", 0);
+  nr::KV res; res["id"] = id; res["ok"] = "0"; auto tp = std::chrono::steady_clock::now();
+  double r[2]; const bool known = clip_range(i, t, r); nr::ScanResult sr; std::string err;
+  nr::ScanHost host;
+  host.get = [&](double ft, nr::ImgRef& img, void*& h) { Img m = fetch(i->src, ft); if (!m.ok) { if (m.h) gEff->clipReleaseImage(m.h); return false; }
+    img = nr::ImgRef{ m.data, m.rb, m.b[0], m.b[1], m.b[2], m.b[3] }; h = m.h; return true; };
+  host.release = [&](void* h) { gEff->clipReleaseImage((OfxPropertySetHandle)h); };
+  host.progress = [&](int done, int total) { nr::keep_responsive(); nr::KV p; p["id"] = id; p["done"] = std::to_string(done); p["total"] = std::to_string(total); nr::write_msg(dir + nr::kScanProg, p); return !nr::file_exists(dir + nr::kScanCancel) && !nr::file_exists(dir + nr::kScanReq); };   // 창에서 멈췄거나 새로 요청했으면 그만둔다
+  try {
+    if (!nr::scan_noisiest(r[0], r[1], t, gamma, host, sr)) err = sr.cancelled ? "cancelled" : "no readable frame of at least 128x128";
+    else {
+      std::vector<Img> im; std::vector<nr::ImgRef> nbs; Img c = fetch(i->src, sr.time); float sg[3][nr::kBands], cv[8]; nr::ProfileInfo info; std::vector<int> used; std::string desc; int mid[2] = { 0, 0 };
+      if (!c.ok) err = "cannot read the frame";
+      else {
+        for (int k : { -1, 1, -2, 2 }) { if (sr.time + k < r[0] || sr.time + k > r[1]) continue; Img n = fetch(i->src, sr.time + k); if (!n.h) continue; im.push_back(n);
+          if (n.ok && n.b[2] - n.b[0] == c.b[2] - c.b[0] && n.b[3] - n.b[1] == c.b[3] - c.b[1]) nbs.push_back(nr::ImgRef{ n.data, n.rb, n.b[0], n.b[1], n.b[2], n.b[3] }); }
+        nr::keep_responsive();
+        if (nr::analyze_spot_cpu(nr::ImgRef{ c.data, c.rb, c.b[0], c.b[1], c.b[2], c.b[3] }, gamma, sr.spot, sg, cv, err, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info)) {
+          // 창은 위에서 아래 좌표를 쓴다
+          const int x1 = sr.spot.x1 - c.b[0], y1 = c.b[3] - sr.spot.y2, w = sr.spot.x2 - sr.spot.x1, h = sr.spot.y2 - sr.spot.y1; mid[0] = x1 + w / 2; mid[1] = y1 + h / 2;
+          std::string us; for (size_t k = 0; k + 1 < used.size(); k += 2) us += (us.empty() ? "" : " ") + std::to_string(used[k] - c.b[0]) + " " + std::to_string(c.b[3] - used[k + 1] - 128);
+          res["used"] = us; res["spot"] = std::to_string(x1) + " " + std::to_string(y1) + " " + std::to_string(x1 + w) + " " + std::to_string(y1 + h);
+          res["sigma"] = nr::floats_to_str(&sg[0][0], 15); res["curve"] = nr::floats_to_str(cv, 8); res["curveC"] = nr::floats_to_str(info.curveC, 8); res["profTemporal"] = info.temporal ? "1" : "0"; res["neighbours"] = nbs.empty() ? "0" : "1";
+          if (known) { res["frame"] = std::to_string((long long)std::llround(sr.time - r[0]) + 1); res["frames"] = std::to_string((long long)std::llround(r[1] - r[0]) + 1); }
+          res["offset"] = std::to_string((long long)std::llround(sr.time - t)); res["scanned"] = std::to_string(sr.scanned);
+        } }
+      for (auto& n : im) gEff->clipReleaseImage(n.h);
+      if (c.h) gEff->clipReleaseImage(c.h);
+      if (err.empty() && export_session(i, sr.time, R, mid, dir, err, desc)) res["ok"] = "1";
+    }
+  } catch (const std::exception& e) { err = e.what(); }
+  if (res["ok"] != "1") res["err"] = err.empty() ? "unknown error" : err;
+  nr::remove_file(dir + nr::kScanCancel); nr::write_msg(dir + nr::kScanRes, res);
+  { char b[320]; std::snprintf(b, sizeof b, "scan: range %.0f..%.0f, %d frames read, %.1f s, %s time=%.0f spot=[%s] sigma=%.3f%%", r[0], r[1], sr.scanned, std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count(), res["ok"] == "1" ? "ok" : res["err"].c_str(), sr.time, res["spot"].c_str(), sr.spot.sigma * 100); nr_log(b); }
+}
 static OfxStatus openProfiler(Inst* i, double t) {
   std::string dir = nr::session_dir(); nr::make_dirs(dir);
   std::string exe = nr::module_dir((const void*)&anchorFn) +
@@ -328,27 +394,13 @@ static OfxStatus openProfiler(Inst* i, double t) {
 #endif
   if (!nr::file_exists(exe)) { notify(i, "BindProfiler was not found next to the plugin:\n" + exe, true); return kOfxStatFailed; }
   nr::KV kv = current_settings(i, t); int R = std::max(3, nr::effective_radius(kv));   // 초기 설정(Temporal 0)에서도 시간 프로파일링을 위해 이웃 프레임을 보낸다
-  Img c = fetch(i->src, t); if (!c.ok) { if (c.h) gEff->clipReleaseImage(c.h); notify(i, "Cannot read the current frame.", true); return kOfxStatFailed; }
-  const int W = c.b[2] - c.b[0], H = c.b[3] - c.b[1], cw = std::min(W, 1920), ch = std::min(H, 1080), cx0 = (W - cw) / 2, cy0 = (H - ch) / 2;   // 위에서 아래 좌표계의 미리보기 크롭
-  std::string err; nr::remove_file(dir + "/result.txt");
-  bool ok = nr::write_rimg(dir + "/center.rimg", c.data, c.rb, c.b[0], c.b[1], c.b[0], c.b[1], c.b[2], c.b[3], err);
-  std::string offs;
-  for (int k = -R; k <= R && ok; ++k) {
-    if (k == 0) continue;
-    Img n = fetch(i->src, t + k); if (!n.ok) { if (n.h) gEff->clipReleaseImage(n.h); continue; }
-    // 이웃 프레임은 크롭 영역만 (OFX 좌표는 아래에서 위로)
-    int rx1 = n.b[0] + cx0, rx2 = rx1 + cw, ry2 = n.b[3] - cy0, ry1 = ry2 - ch;
-    if (nr::write_rimg(dir + "/n_" + std::to_string(k) + ".rimg", n.data, n.rb, n.b[0], n.b[1], rx1, ry1, rx2, ry2, err)) offs += (offs.empty() ? "" : " ") + std::to_string(k);
-    gEff->clipReleaseImage(n.h);
-  }
-  gEff->clipReleaseImage(c.h);
-  if (!ok) { notify(i, "Could not write the session files: " + err, true); return kOfxStatFailed; }
+  std::string err, desc; for (const char* f : { "/result.txt", nr::kScanReq, nr::kScanCancel, nr::kScanProg, nr::kScanRes }) nr::remove_file(dir + f);
+  if (!export_session(i, t, R, nullptr, dir, err, desc)) { notify(i, "Could not prepare the profiler session: " + err, true); return kOfxStatFailed; }
   nr::write_kv(dir + "/settings.txt", kv);
-  nr::KV meta; meta["crop"] = std::to_string(cx0) + " " + std::to_string(cy0) + " " + std::to_string(cw) + " " + std::to_string(ch); meta["offsets"] = offs; nr::write_kv(dir + "/session.txt", meta);
   // 프로파일러 창이 닫힐 때까지 기다린 뒤(모달), Apply 로 닫혔으면 결과를 바로 파라미터에 넣는다. Cancel/창 닫기는 아무것도 바꾸지 않는다.
-  nr_log("profiler: starting " + exe + " session=" + dir + " frame=" + std::to_string(W) + "x" + std::to_string(H) + " neighbour offsets=[" + offs + "]");
+  nr_log("profiler: starting " + exe + " session=" + dir + " " + desc);
   auto tp = std::chrono::steady_clock::now(); int code = -99;
-  if (!nr::run_process_wait(exe, dir, err, &code)) { nr_log("profiler: start failed: " + err); notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
+  if (!nr::run_process_wait(exe, dir, err, &code, [&] { serve_scan(i, t, R, dir); })) { nr_log("profiler: start failed: " + err); notify(i, "Could not start the profiler: " + err, true); return kOfxStatFailed; }
   nr::KV res = nr::read_kv(dir + "/result.txt");
   { char b[320]; std::snprintf(b, sizeof b, "profiler: closed after %.1f s, exit code %d%s, result.txt %s applied=%s", std::chrono::duration<double>(std::chrono::steady_clock::now() - tp).count(), code,
       code == 3 ? " (cannot read session files)" : code == 4 ? " (GLFW init failed)" : code == 5 ? " (window creation failed / OpenGL unavailable)" : "", res.empty() ? "missing" : "found", res.count("applied") ? res["applied"].c_str() : "-"); nr_log(b); }
