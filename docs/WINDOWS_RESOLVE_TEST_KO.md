@@ -42,8 +42,11 @@
 1. `Open Noise Profiler...` 클릭.
 - 확인: **Bind - Noise Profiler** 창이 리졸브 위에 뜬다(항상 위). 이때 리졸브 창이 "응답 없음"으로 바뀌는지 기록해 달라(정상은 바뀌지 않음; 바뀌어도 프로파일러를 닫으면 돌아오는 것이 기대 동작).
 - 창이 안 뜨면 로그의 `profiler:` 줄(종료 코드 3/4/5 의미가 같이 적힘)을 확인.
-2. 프로파일러에서 값을 눈에 띄게 바꾼다(예: Luma NR 를 80 으로).
-3. **Apply** 클릭 → 창이 닫힌다.
+2. **Auto Profile (noisiest spot)** 클릭.
+- 확인: `Scanning clip: N / M` 진행 막대가 움직이고, 끝나면 노이즈가 가장 많은 프레임으로 화면이 바뀌면서 빨간 `Noisiest spot` 상자가 보인다. 로그의 `scan: range A..B, ... ok time=T spot=[...]` 줄에서 A..B 가 클립 길이와 맞는지 확인한다(`no usable clip range` 가 있으면 현재 프레임 앞뒤 48프레임만 훑은 것).
+- 훑는 동안 **Stop** 을 누르면 멈추고 아무 값도 바뀌지 않는다.
+3. 프로파일러에서 값을 눈에 띄게 바꾼다(예: Luma NR 를 80 으로).
+4. **Apply** 클릭 → 창이 닫힌다.
 - 확인: 닫힌 직후 리졸브의 Luma NR 등 파라미터가 방금 바꾼 값으로 **자동으로** 바뀌고 화면에 반영된다(Import 버튼 없이). 로그에 `profiler: closed after ... exit code 0 ... applied=1`, `profiler: applied`, `profile imported: ...` 가 남는다.
 
 ## 6. Cancel 확인

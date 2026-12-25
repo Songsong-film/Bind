@@ -1,6 +1,8 @@
 // Bind Noise Profiler - 플러그인과 별도 프로세스로 뜨는 Neat Video 스타일 창 (Dear ImGui + GLFW + OpenGL)
 // 흐름: 플러그인이 현재 프레임/주변 프레임을 세션 폴더에 내보냄 -> 이 창에서 프로파일/설정 조정, 노이즈 시각화, 미리보기 -> Apply 로 result.txt 저장
 #include "profiler_core.h"
+#include "../nr_scan.h"
+#include "../platform_proc.h"
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -43,6 +45,7 @@ struct App {
   std::vector<float> nmap; int ncw = 0, nch = 0; float nvmax = 0, frameSigma = 0;
   float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }, curveC[8] = {}; bool hasProfile = false, profTemporal = false; std::vector<int> used; std::string msg;
   float zoom = 1.f, panX = 0, panY = 0; bool fitted = false; int tool = 0, viewMode = 2; bool showMap = true, showSamples = true; float mapAlpha = 0.55f, split = 0.5f;
+  bool canScan = false, scanning = false; int scanId = 0, scanDone = 0, scanTotal = 0; double scanPoll = 0; int spot[4] = { 0, 0, 0, 0 }; bool hasSpot = false;   // Auto Profile: 플러그인에 요청한 클립 훑기와 찾은 지점
   int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; int prev[4] = { 0, 0, 0, 0 };
   // 미리보기 작업자
   std::mutex m; std::condition_variable cv; bool have = false, quit = false; std::chrono::steady_clock::time_point stamp; KV pendSt; int pendRect[4] = { 0, 0, 0, 0 };
@@ -68,9 +71,10 @@ static void from_kv(App& a, const KV& kv) {
   if (kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15) { a.hasProfile = true; a.profTemporal = kv_d(kv, "profTemporal", 0) > 0.5; for (int i = 0; i < 15; ++i) (&a.sigma[0][0])[i] = sg[i]; if (cv.size() == 8) for (int i = 0; i < 8; ++i) a.curve[i] = cv[i]; if (cvC.size() == 8) for (int i = 0; i < 8; ++i) a.curveC[i] = cvC[i]; }
 }
 
-static void request_preview(App& a) {
-  std::lock_guard<std::mutex> g(a.m); a.pendSt = to_kv(a, false); { char b[32]; std::snprintf(b, sizeof b, "%.6g", a.panelGain); a.pendSt["nvGain"] = b; } std::memcpy(a.pendRect, a.prev, sizeof(a.prev)); a.have = true; a.stamp = std::chrono::steady_clock::now(); a.cv.notify_all();
+static void request_preview_locked(App& a) {   // a.m 을 잡은 상태에서 부른다
+  a.pendSt = to_kv(a, false); { char b[32]; std::snprintf(b, sizeof b, "%.6g", a.panelGain); a.pendSt["nvGain"] = b; } std::memcpy(a.pendRect, a.prev, sizeof(a.prev)); a.have = true; a.stamp = std::chrono::steady_clock::now(); a.cv.notify_all();
 }
+static void request_preview(App& a) { std::lock_guard<std::mutex> g(a.m); request_preview_locked(a); }
 static void worker_main(App* ap) {
   App& a = *ap;
   for (;;) {
@@ -97,10 +101,43 @@ static void worker_main(App* ap) {
 }
 
 static void clamp_preview(App& a) {
-  int inset = std::min(effective_halo(to_kv(a, false)), std::max(0, (a.crops[0].w - 64) / 2 - 1)); int insetY = std::min(inset, std::max(0, (a.crops[0].h - 64) / 2 - 1));
-  int x1 = a.cropX + inset, y1 = a.cropY + insetY, x2 = a.cropX + a.crops[0].w - inset, y2 = a.cropY + a.crops[0].h - insetY;
+  const int cw = a.crops[0].w, ch = a.crops[0].h, halo = effective_halo(to_kv(a, false)), ix = std::min(halo, std::max(0, (cw - 64) / 2 - 1)), iy = std::min(halo, std::max(0, (ch - 64) / 2 - 1));
+  // 크롭 가장자리에서는 필터가 쓸 주변 화소만큼 안쪽으로 둔다. 프레임 가장자리와 맞닿은 쪽은 실제 렌더와 조건이 같으므로 끝까지 허용한다 (노이즈가 가장 많은 지점은 구석인 경우가 많다)
+  int x1 = a.cropX > 0 ? a.cropX + ix : 0, y1 = a.cropY > 0 ? a.cropY + iy : 0;
+  int x2 = a.cropX + cw < a.center.w ? a.cropX + cw - ix : a.center.w, y2 = a.cropY + ch < a.center.h ? a.cropY + ch - iy : a.center.h;
   int w = std::max(64, std::min(a.prev[2] - a.prev[0], x2 - x1)), h = std::max(64, std::min(a.prev[3] - a.prev[1], y2 - y1));
   a.prev[0] = std::max(x1, std::min(a.prev[0], x2 - w)); a.prev[1] = std::max(y1, std::min(a.prev[1], y2 - h)); a.prev[2] = a.prev[0] + w; a.prev[3] = a.prev[1] + h;
+}
+// 세션 폴더의 프레임들 (플러그인이 내보낸 전체 프레임 + 앞뒤 프레임의 크롭)
+struct Frames { FrameF center; std::vector<FrameF> crops; int ci = 0, cropX = 0, cropY = 0, maxT = 0; bool canScan = false; };
+static bool load_frames(const std::string& dir, Frames& a, std::string& err) {
+  KV meta = read_kv(dir + "/session.txt"); a.canScan = kv_d(meta, "scan", 0) > 0.5;
+  if (!read_rimg(dir + "/center.rimg", a.center.w, a.center.h, a.center.rgba, err)) return false;
+  std::vector<float> cr = kv_floats(meta, "crop"); if (cr.size() == 4) { a.cropX = (int)cr[0]; a.cropY = (int)cr[1]; }
+  int cw = cr.size() == 4 ? (int)cr[2] : a.center.w, chh = cr.size() == 4 ? (int)cr[3] : a.center.h; cw = std::min(cw, a.center.w); chh = std::min(chh, a.center.h);
+  std::vector<float> offs = kv_floats(meta, "offsets");   // 이웃 프레임 시간 오프셋 (센터 제외)
+  std::vector<int> ks; for (float o : offs) ks.push_back((int)o); ks.push_back(0); std::sort(ks.begin(), ks.end());
+  int before = 0, after = 0;
+  for (int k : ks) { FrameF f; if (k == 0) { f.w = cw; f.h = chh; f.rgba.resize((size_t)cw * chh * 4);
+      for (int y = 0; y < chh; ++y) std::memcpy(&f.rgba[(size_t)y * cw * 4], &a.center.rgba[((size_t)(y + a.cropY) * a.center.w + a.cropX) * 4], (size_t)cw * 16); a.ci = (int)a.crops.size(); }
+    else if (!read_rimg(dir + "/n_" + std::to_string(k) + ".rimg", f.w, f.h, f.rgba, err)) continue;
+    if (k < 0) ++before;
+    if (k > 0) ++after; a.crops.push_back(std::move(f)); }
+  a.maxT = std::min(kMaxR, std::min(before, after)); return true;
+}
+static void take_frames(App& a, Frames& f) {
+  a.center = std::move(f.center); a.crops = std::move(f.crops); a.ci = f.ci; a.cropX = f.cropX; a.cropY = f.cropY; a.maxT = f.maxT; a.canScan = f.canScan; a.ui.temporal = std::min(a.ui.temporal, a.maxT);
+}
+static void upload_frame(App& a) {
+  // 프레임 텍스처 (GL 최대 크기를 넘으면 간격 샘플링으로 축소)
+  { GLint mx = 8192; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mx); a.dsFactor = std::max(1, (std::max(a.center.w, a.center.h) + mx - 1) / mx);
+    std::vector<uint8_t> d; to_display(a.center, a.ui.gamma, d); if (a.dsFactor == 1) upload(a.texFrame, d.data(), a.center.w, a.center.h, true);
+    else { int w = a.center.w / a.dsFactor, h = a.center.h / a.dsFactor; std::vector<uint8_t> s((size_t)w * h * 4); for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) std::memcpy(&s[((size_t)y * w + x) * 4], &d[((size_t)(y * a.dsFactor) * a.center.w + x * a.dsFactor) * 4], 4); upload(a.texFrame, s.data(), w, h, true); } }
+  noise_map(a.center, a.ui.gamma, 32, a.nmap, a.ncw, a.nch); { std::vector<uint8_t> hm; a.nvmax = heatmap(a.nmap, a.ncw, a.nch, 0.f, 255, hm); upload(a.texHeat, hm.data(), a.ncw, a.nch, true);
+    std::vector<float> t; for (float v : a.nmap) if (v > 0) t.push_back(v); if (!t.empty()) { std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end()); a.frameSigma = t[t.size() / 2]; } }
+}
+static void set_auto_tune(App& a, bool hasNeighbours) {   // 분석값에 맞춰 설정 자동 조정
+  AutoTune at = auto_tune(a.sigma, hasNeighbours); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT);
 }
 static void run_profile(App& a, bool useRoi) {
   ImgRef img{ a.center.rgba.data(), a.center.w * 16, 0, 0, a.center.w, a.center.h }; std::string err; std::vector<int> used; float sg[3][kBands], cv[8];
@@ -115,28 +152,47 @@ static void run_profile(App& a, bool useRoi) {
   bool ok = analyze_cpu(img, a.ui.gamma, sg, cv, err, roi, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info);
   if (!ok) { a.msg = "Auto Profile failed: " + err; return; }
   std::memcpy(a.sigma, sg, sizeof(sg)); std::memcpy(a.curve, cv, sizeof(cv)); std::memcpy(a.curveC, info.curveC, sizeof(a.curveC)); a.hasProfile = true; a.profTemporal = info.temporal; a.used = used;
-  { AutoTune at = auto_tune(sg, !nbs.empty()); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT); }   // 분석값에 맞춰 설정 자동 조정
+  a.hasSpot = false; set_auto_tune(a, !nbs.empty());
   a.msg = std::string(info.temporal ? "Profile measured from frame differences (texture-safe), " : "Single-frame profile (no neighbouring frames), ") + std::to_string(used.size() / 2) + " blocks.";
   request_preview(a);
+}
+
+// Auto Profile: 클립에서 노이즈가 가장 많은 프레임과 지점을 찾아 그 지점을 분석한다. 프레임은 호스트만 읽을 수 있어 기다리고 있는 플러그인에 맡긴다 (nr_scan.h).
+static void start_scan(App& a) {
+  if (!a.canScan) { run_profile(a, false); return; }   // 플러그인 없이 세션 폴더만 연 경우: 가진 프레임으로 분석
+  remove_file(a.dir + kScanCancel); remove_file(a.dir + kScanProg); remove_file(a.dir + kScanRes);
+  KV rq; rq["id"] = std::to_string(++a.scanId); rq["gamma"] = std::to_string(a.ui.gamma);
+  if (!write_msg(a.dir + kScanReq, rq)) { a.msg = "Auto Profile failed: cannot write to the session folder."; return; }
+  a.scanning = true; a.scanDone = a.scanTotal = 0; a.msg.clear();
+}
+static void cancel_scan(App& a) { remove_file(a.dir + kScanReq); KV c; c["id"] = std::to_string(a.scanId); write_msg(a.dir + kScanCancel, c); a.scanning = false; ++a.scanId; a.msg = "Auto Profile cancelled."; }
+static void poll_scan(App& a, double now) {
+  if (!a.scanning || now - a.scanPoll < 0.1) return; a.scanPoll = now; const std::string id = std::to_string(a.scanId); KV kv;
+  if (!file_exists(a.dir + kScanRes)) { if (read_msg(a.dir + kScanProg, kv) && kv["id"] == id) { a.scanDone = (int)kv_d(kv, "done", 0); a.scanTotal = (int)kv_d(kv, "total", 0); } return; }
+  { std::lock_guard<std::mutex> g(a.m); a.have = false; if (a.busy) return; }   // 미리보기 작업자가 지금 프레임을 쓰는 중이면 끝난 뒤에 바꾼다
+  if (!read_msg(a.dir + kScanRes, kv)) return;
+  remove_file(a.dir + kScanRes); if (kv["id"] != id) return;
+  a.scanning = false; std::string err; std::vector<float> sg = kv_floats(kv, "sigma"), cv = kv_floats(kv, "curve"), cvC = kv_floats(kv, "curveC"), sp = kv_floats(kv, "spot"); Frames f;
+  if (kv["ok"] != "1" || sg.size() != 15 || cv.size() != 8 || cvC.size() != 8 || sp.size() != 4) { a.msg = "Auto Profile failed: " + kv["err"]; request_preview(a); return; }
+  if (!load_frames(a.dir, f, err)) { a.msg = "Auto Profile failed: " + err; request_preview(a); return; }
+  { std::lock_guard<std::mutex> g(a.m);
+    take_frames(a, f); std::copy(sg.begin(), sg.end(), &a.sigma[0][0]); std::copy(cv.begin(), cv.end(), a.curve); std::copy(cvC.begin(), cvC.end(), a.curveC); a.hasProfile = true; a.profTemporal = kv["profTemporal"] == "1";
+    a.used.clear(); for (float v : kv_floats(kv, "used")) a.used.push_back((int)v);
+    for (int k = 0; k < 4; ++k) a.spot[k] = (int)sp[k]; a.hasSpot = true; a.hasRoi = false; set_auto_tune(a, kv["neighbours"] == "1");
+    const int pw = std::min(512, a.crops[0].w - 2), ph = std::min(512, a.crops[0].h - 2); a.prev[0] = (a.spot[0] + a.spot[2] - pw) / 2; a.prev[1] = (a.spot[1] + a.spot[3] - ph) / 2; a.prev[2] = a.prev[0] + pw; a.prev[3] = a.prev[1] + ph; clamp_preview(a);
+    a.resReady = false; a.resW = 0; a.panW = 0; request_preview_locked(a); }
+  if (a.texPrev.id) { glDeleteTextures(1, &a.texPrev.id); a.texPrev.id = 0; }   // 이전 프레임의 미리보기를 새 프레임 위에 그리지 않는다
+  upload_frame(a); a.fitted = false;
+  { char b[320]; const long off = (long)kv_d(kv, "offset", 0); char pos[48] = "the playhead frame"; if (off) std::snprintf(pos, sizeof pos, "%+ld from the playhead", off);
+    std::snprintf(b, sizeof b, "Noisiest spot: %s (%s), at (%d, %d). %s frames scanned. %s", kv.count("frames") ? ("frame " + kv["frame"] + " of " + kv["frames"]).c_str() : "near the current frame", pos, (a.spot[0] + a.spot[2]) / 2, (a.spot[1] + a.spot[3]) / 2, kv["scanned"].c_str(),
+      a.profTemporal ? "Measured from frame differences (texture-safe)." : "Single-frame measurement."); a.msg = b; }
 }
 
 int main(int argc, char** argv) {
   if (argc < 2) { std::fprintf(stderr, "usage: BindProfiler <session dir>\n"); return 2; }
   App app; App& a = app; a.dir = argv[1]; std::string err;
   a.base = read_kv(a.dir + "/settings.txt"); from_kv(a, a.base);
-  KV meta = read_kv(a.dir + "/session.txt");
-  if (!read_rimg(a.dir + "/center.rimg", a.center.w, a.center.h, a.center.rgba, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; }
-  { std::vector<float> cr = kv_floats(meta, "crop"); if (cr.size() == 4) { a.cropX = (int)cr[0]; a.cropY = (int)cr[1]; } else { a.cropX = 0; a.cropY = 0; }
-    int cw = cr.size() == 4 ? (int)cr[2] : a.center.w, chh = cr.size() == 4 ? (int)cr[3] : a.center.h; cw = std::min(cw, a.center.w); chh = std::min(chh, a.center.h);
-    std::vector<float> offs = kv_floats(meta, "offsets");   // 이웃 프레임 시간 오프셋 (센터 제외)
-    std::vector<int> ks; for (float o : offs) ks.push_back((int)o); ks.push_back(0); std::sort(ks.begin(), ks.end());
-    int before = 0, after = 0;
-    for (int k : ks) { FrameF f; if (k == 0) { f.w = cw; f.h = chh; f.rgba.resize((size_t)cw * chh * 4);
-        for (int y = 0; y < chh; ++y) std::memcpy(&f.rgba[(size_t)y * cw * 4], &a.center.rgba[((size_t)(y + a.cropY) * a.center.w + a.cropX) * 4], (size_t)cw * 16); a.ci = (int)a.crops.size(); }
-      else if (!read_rimg(a.dir + "/n_" + std::to_string(k) + ".rimg", f.w, f.h, f.rgba, err)) continue;
-      if (k < 0) ++before;
-      if (k > 0) ++after; a.crops.push_back(std::move(f)); }
-    a.maxT = std::min(kMaxR, std::min(before, after)); a.ui.temporal = std::min(a.ui.temporal, a.maxT); }
+  { Frames f; if (!load_frames(a.dir, f, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 3; } take_frames(a, f); }
 
   if (!glfwInit()) return 4;
 #ifdef __APPLE__
@@ -156,12 +212,7 @@ int main(int argc, char** argv) {
 #endif
   ImGui_ImplGlfw_InitForOpenGL(win, true); ImGui_ImplOpenGL3_Init(glsl);
 
-  // 프레임 텍스처 (GL 최대 크기를 넘으면 간격 샘플링으로 축소)
-  { GLint mx = 8192; glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mx); a.dsFactor = std::max(1, (std::max(a.center.w, a.center.h) + mx - 1) / mx);
-    std::vector<uint8_t> d; to_display(a.center, a.ui.gamma, d); if (a.dsFactor == 1) upload(a.texFrame, d.data(), a.center.w, a.center.h, true);
-    else { int w = a.center.w / a.dsFactor, h = a.center.h / a.dsFactor; std::vector<uint8_t> s((size_t)w * h * 4); for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) std::memcpy(&s[((size_t)y * w + x) * 4], &d[((size_t)(y * a.dsFactor) * a.center.w + x * a.dsFactor) * 4], 4); upload(a.texFrame, s.data(), w, h, true); } }
-  noise_map(a.center, a.ui.gamma, 32, a.nmap, a.ncw, a.nch); { std::vector<uint8_t> hm; a.nvmax = heatmap(a.nmap, a.ncw, a.nch, 0.f, 255, hm); upload(a.texHeat, hm.data(), a.ncw, a.nch, true);
-    std::vector<float> t; for (float v : a.nmap) if (v > 0) t.push_back(v); if (!t.empty()) { std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end()); a.frameSigma = t[t.size() / 2]; } }
+  upload_frame(a);
   { int pw = std::min(512, a.crops[0].w - 2), ph = std::min(512, a.crops[0].h - 2); a.prev[0] = a.cropX + (a.crops[0].w - pw) / 2; a.prev[1] = a.cropY + (a.crops[0].h - ph) / 2; a.prev[2] = a.prev[0] + pw; a.prev[3] = a.prev[1] + ph; clamp_preview(a); }
   a.worker = std::thread(worker_main, &a); request_preview(a);
   bool applied = false;
@@ -171,6 +222,7 @@ int main(int argc, char** argv) {
     { std::lock_guard<std::mutex> g(a.m); if (a.resReady && a.resW > 0) { upload(a.texPrev, (a.viewMode == 4 ? a.resRem : a.resDen).data(), a.resW, a.resH, true);
         if (a.panOk) for (int k = 0; k < 3; ++k) upload(a.texPan[k], a.resPan[a.panelSrc][k].data(), a.panW, a.panH, true);
         a.resReady = false; } }
+    poll_scan(a, glfwGetTime());
     const ImGuiViewport* vp = ImGui::GetMainViewport(); ImGui::SetNextWindowPos(vp->WorkPos); ImGui::SetNextWindowSize(vp->WorkSize);
     ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar);
     const float panelW = 400.f * std::max(1.f, sx), footer = 44.f * std::max(1.f, sx); ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -206,6 +258,9 @@ int main(int argc, char** argv) {
         else dl->AddImage(tid(a.texPrev), a0, a1); }
       dl->AddRect(a0, a1, IM_COL32(255, 210, 60, 255), 0, 0, 2.f);
       if (a.hasRoi) dl->AddRect(toScr((float)std::min(a.roi[0], a.roi[2]), (float)std::min(a.roi[1], a.roi[3])), toScr((float)std::max(a.roi[0], a.roi[2]), (float)std::max(a.roi[1], a.roi[3])), IM_COL32(80, 200, 255, 255), 0, 0, 2.f);   // 미리보기 위에 그려 가려지지 않게
+      if (a.hasSpot) { ImVec2 s0 = toScr((float)a.spot[0], (float)a.spot[1]), s1 = toScr((float)a.spot[2], (float)a.spot[3]); dl->AddRect(s0, s1, IM_COL32(255, 60, 60, 255), 0, 0, 3.f);
+        const char* st = "Noisiest spot"; ImVec2 ts = ImGui::CalcTextSize(st); ImVec2 tp(std::max(p0.x + 4, std::min(s0.x, p1.x - ts.x - 4)), s0.y - ts.y - 4 < p0.y ? s1.y + 4 : s0.y - ts.y - 4);
+        dl->AddRectFilled(ImVec2(tp.x - 3, tp.y - 1), ImVec2(tp.x + ts.x + 3, tp.y + ts.y + 1), IM_COL32(0, 0, 0, 170)); dl->AddText(tp, IM_COL32(255, 110, 110, 255), st); }
       if (a.busy) dl->AddText(ImVec2(a0.x + 6, a0.y + 4), IM_COL32(255, 255, 0, 255), "updating preview...");
       dl->PopClipRect();
       ImVec2 q = toImg(mp); char sb[128]; std::snprintf(sb, sizeof sb, "%d%%   (%d, %d)", (int)(a.zoom * 100), (int)q.x, (int)q.y); dl->AddText(ImVec2(p0.x + 8, p1.y - 22), IM_COL32(255, 255, 255, 230), sb);
@@ -236,9 +291,15 @@ int main(int argc, char** argv) {
     // ---------------- 우: 패널
     ImGui::BeginChild("panel", ImVec2(panelW, avail.y - footer), true);
     if (ImGui::CollapsingHeader("1. Noise Profile", ImGuiTreeNodeFlags_DefaultOpen)) {
-      if (ImGui::Button("Auto Profile (whole frame)")) run_profile(a, false);
-      ImGui::SameLine(); if (ImGui::Button("Auto Profile (selected area)")) run_profile(a, true);
-      if (a.hasProfile && ImGui::Button("Use generic profile")) { a.hasProfile = false; a.used.clear(); changed = true; }
+      if (a.scanning) {
+        char ov[64]; if (a.scanTotal > 0 && a.scanDone < a.scanTotal) std::snprintf(ov, sizeof ov, "Scanning clip: %d / %d", a.scanDone + 1, a.scanTotal); else std::snprintf(ov, sizeof ov, a.scanTotal > 0 ? "Analysing the noisiest spot..." : "Scanning clip...");
+        ImGui::ProgressBar(a.scanTotal > 0 ? (float)a.scanDone / a.scanTotal : 0.f, ImVec2(-90 * std::max(1.f, sx), 0), ov); ImGui::SameLine(); if (ImGui::Button("Stop")) { cancel_scan(a); request_preview(a); }   // poll_scan 이 지운 미리보기 요청을 되살린다
+      } else {
+        if (ImGui::Button("Auto Profile (noisiest spot)")) start_scan(a);
+        ImGui::SameLine(); if (ImGui::Button("Selected area")) run_profile(a, true);
+      }
+      if (a.hasProfile && ImGui::Button("Use generic profile")) { a.hasProfile = false; a.used.clear(); a.hasSpot = false; changed = true; }
+      if (a.msg.empty() && !a.hasProfile && !a.scanning) ImGui::TextDisabled("Auto Profile finds the frame and spot with the most noise\nin the clip and measures the noise there.");
       if (!a.msg.empty()) ImGui::TextWrapped("%s", a.msg.c_str());
       ImGui::Separator();
       const char* nm[3] = { "Luma (Y)", "Chroma (Cb)", "Chroma (Cr)" };
@@ -285,7 +346,7 @@ int main(int argc, char** argv) {
       ImGui::Checkbox("Noise map", &a.showMap); ImGui::SameLine(); ImGui::Checkbox("Profile samples", &a.showSamples); if (a.showMap) ImGui::SliderFloat("Map opacity", &a.mapAlpha, 0.f, 1.f, "%.2f");
       if (ImGui::Button("Fit")) a.fitted = false; ImGui::SameLine(); if (ImGui::Button("100%")) { a.zoom = 1.f; }
       { std::lock_guard<std::mutex> g(a.m); if (a.nBefore > 0) ImGui::Text("Preview noise: %.2f%% -> %.2f%%  (%.1f dB)", a.nBefore * 100.f, a.nAfter * 100.f, 20.f * std::log10(a.nBefore / std::max(a.nAfter, 1e-6f))); if (!a.resErr.empty()) ImGui::TextWrapped("%s", a.resErr.c_str()); }
-      ImGui::TextDisabled("Wheel: zoom   Right/Middle drag: pan\nYellow box = preview (move it with the 'Preview area' tool).\nGreen boxes = flat areas used for the profile.");
+      ImGui::TextDisabled("Wheel: zoom   Right/Middle drag: pan\nYellow box = preview (move it with the 'Preview area' tool).\nRed box = noisiest spot found by Auto Profile.\nGreen boxes = areas used for the profile.");
     }
     ImGui::EndChild();
     ImGui::Separator();
@@ -297,6 +358,7 @@ int main(int argc, char** argv) {
     ImGui::Render(); int fw, fh; glfwGetFramebufferSize(win, &fw, &fh); glViewport(0, 0, fw, fh); glClearColor(0.1f, 0.1f, 0.1f, 1.f); glClear(GL_COLOR_BUFFER_BIT);
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); glfwSwapBuffers(win);
   }
+  if (a.scanning) cancel_scan(a);   // 기다리는 플러그인이 훑기를 멈추게 한다
   { std::lock_guard<std::mutex> g(a.m); a.quit = true; a.cv.notify_all(); } a.worker.join();
   ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown(); ImGui::DestroyContext(); glfwDestroyWindow(win); glfwTerminate();
   return applied ? 0 : 1;

@@ -180,6 +180,12 @@ NR_BENCH_IMAGE=scene.rimg NR_BENCH_SIGMA="<bind_cli --profile auto-t 의 SIGMA15
 - 시도했으나 뺀 것: (1) 1/4 해상도 평면으로 비교 - 격자 위상이 어긋난 윤곽을 불일치로 봐 얼굴 -0.3 dB. (2) 네 모서리 중 최솟값(물체 경계 보호) - 손금 검출이 약해지고, 문턱을 낮추면 고정 화면 -0.4 dB. (3) `tLevel` 100 - 손은 좋아지나 얼굴 -0.5 dB. (4) 공간 필터 강도를 올려 남은 노이즈 보완 - 효과가 거의 없다.
 - 평가 함정: 손 전체의 keep 은 윤곽이 지배해 손금 손실이 보이지 않는다. 회귀 테스트는 `nr_motion_test` 의 "untrackable motion"(keep 0.616 -> 0.771, 9.1 -> 11.1 dB).
 
+### 노이즈가 가장 많은 지점 분석 (`find_noisiest_cpu`, `scan_noisiest`, `analyze_spot_cpu`)
+- 프레임은 호스트만 읽을 수 있다. 창이 세션 폴더에 `scan_req.txt` 를 쓰면, 창이 닫히기를 기다리던 플러그인(`run_process_wait` 의 poll)이 클립을 훑고 새 프레임들과 `scan_res.txt` 를 돌려준다. 취소는 `scan_cancel.txt`. 메시지 파일은 맨 끝 `~end` 표시가 있어야 다 쓴 것으로 본다.
+- 노이즈 판정: 단일 프레임 값 S 와 이웃 프레임 정렬 차이 D 의 비(D/S >= 0.85)와 셀 사이 편차(het <= 1.6). 평탄도 점수(`flat_score` < 4)는 실촬영에서 완만한 명암만으로 수십~수천이 나와 쓸 수 없었다.
+- 시도했으나 뺀 것: 곡선 전체를 지점의 밝기에서 1 이 되게 나누기. 곡선이 가파른 로그 촬영에서 중간 밝기의 노이즈를 1.5배 이상으로 부풀렸다. 지금은 지점 밝기의 양옆 두 점만 올린다.
+- 회귀 테스트: `nr_spot_test`.
+
 ## 9. 8x8 DCT 위너, 부분 노이즈 복원, 시공간 NLM (논문 기법 반영)
 조사 보고서(Neat Video 수준 목표)와 개선안 보고서(방향성 질감)에 남아 있던 세 가지를 같은 평가로 재서 채택 여부를 정했다. 평가: `static_eval.py`(F-log2 ISO 6400 삼각대, 크롭 wall/dark/glass/cable/lamp x 센터 64/76/90/102, 전체 프레임 프로파일, 자동값 lumaNR=61 chromaNR=88 detail=46 temporal=4, 정지 + `--pan 3,1`), `nr_bench`, 새 `nr_texture_test`, RED 홀드아웃(`video_eval.py`, Noise Test.mov 5크롭).
 - **`k_dctw`(공간 2단계, 기본 켬, Balanced/High)**: 파일럿 P = NLM + 웨이블릿 결과(accOff + resOff), 입력 T = 시간 필터 결과(시간 필터 직후 oCL 에 복사; oCL 은 먼지 제거 평면이라 그 뒤로 비어 있다). 블록마다 계수 k 의 이득 `G = max(0, P² - r·s²) / (max(0, P² - r·s²) + dctK·β²·s²)`, 출력 `G·(P + β(T - P))`, `u+v < dctLow` 계수는 P 그대로(거친 대역은 웨이블릿 몫). `s` = 계수별 노이즈(`NoiseCalib::dctS`, 합성 노이즈의 8x8 DCT, (u,v)/(v,u) 평균 36개/채널) x 블록 평균 시간 잔여 노이즈 g x 밝기 곡선. `r = dctR + dctRA·max(0, 1 - Σ(T-P)²/Σs²)`(파일럿 잔여 노이즈: P = S + Np 이고 Np 가 노이즈를 매끈하게 한 것이면 E(T-P)² = s² - E Np²), 구조 게이트가 높으면 `r x max(0, 1 - dctRG·gate)`. 집계는 Kaiser 창 x 1/(잔여 노이즈 전력)(BM3D), 블록 위치 클래스마다 따로 실행해 같은 실행 안에서 블록이 겹치지 않는다(원자 연산 없음, CPU/OpenCL 비트 일치 확인). 누적 평면은 oD + 레벨 루프 뒤 빈 nxtOff 를 써 추가 메모리 없음. 계수 표는 KArgs 의 float 108개로 넘긴다(KArgs 992 바이트, OpenCL 커널 인자 최소 보장 1024 바이트 이내).

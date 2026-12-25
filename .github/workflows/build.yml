@@ -67,6 +67,8 @@ jobs:
           BIND_NO_AVX2=1 ./nr_ai_test   # AVX2 없는 CPU 가 쓰는 공용 커널 경로
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_motion_test tests/nr_motion_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
           ./nr_motion_test
+          g++ -O2 -std=c++17 -pthread -Isrc -o nr_spot_test tests/nr_spot_test.cpp src/nr_cpu.cpp src/nr_pipeline.cpp
+          ./nr_spot_test
           g++ -O2 -std=c++17 -pthread -Isrc -o nr_real_eval tests/nr_real_eval.cpp src/nr_cpu.cpp src/nr_pipeline.cpp   # 실촬영 평가 도구: 컴파일만 확인 (데이터는 tools/fetch_real_noise.py 로 받아 수동 실행)
 
   # ------------------------------------------------------------------ OpenCL 커널이 CPU 결과와 같은지 (pocl = CPU 기반 OpenCL 구현, GPU 불필요)

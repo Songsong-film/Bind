@@ -119,6 +119,35 @@ void load_block(const ImgRef& s, int mode, int gx0, int gy0, std::vector<float> 
   }
 }
 float lumaY(const ImgRef& s, int mode, int gx, int gy) { const float* p = nr_px((const char*)s.data, s.rowBytes, s.x1, s.y1, s.x2, s.y2, gx, gy); return (nr_vf(p[0], mode) + nr_vf(p[1], mode) + nr_vf(p[2], mode)) * 0.57735027f; }
+// 평탄도: 16x16 서브블록 평균의 평면 보정 잔차 분산 vs 화이트 노이즈 기대값 (1 근처 = 노이즈뿐인 평탄한 블록). tot = 블록의 루마 sigma
+float flat_score(const std::vector<float>& pl, float tot) {
+  const int B = kB; double m[64], sz = 0; int n = 0;
+  for (int by2 = 0; by2 < 8; ++by2) for (int bx2 = 0; bx2 < 8; ++bx2, ++n) { double a = 0; for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) a += pl[(by2 * 16 + y) * B + bx2 * 16 + x]; m[n] = a / 256.0; sz += m[n]; }
+  double mx = 3.5, mz = sz / 64; double cxx = 0, cxz = 0, cyz = 0;
+  for (int i = 0; i < 64; ++i) { double dx = (i % 8) - mx, dy = (i / 8) - mx; cxx += dx * dx; cxz += dx * (m[i] - mz); cyz += dy * (m[i] - mz); }
+  double ax = cxz / cxx, ay = cyz / cxx, vr = 0;
+  for (int i = 0; i < 64; ++i) { double dx = (i % 8) - mx, dy = (i / 8) - mx; double r = m[i] - mz - ax * dx - ay * dy; vr += r * r; }
+  return (float)(vr / 61.0 / std::max(1e-12, (double)tot * tot / 256.0));
+}
+// 블록 (gx0,gy0) 을 이웃 프레임 nb 에서 정수 오프셋으로 정렬한 뒤의 차이 / sqrt(2) (3 채널, 평균 제거): 장면 내용은 상쇄되고 노이즈만 남는다
+void aligned_diff(const ImgRef& s, const ImgRef& nb, int mode, int gx0, int gy0, std::vector<float> b3[3]) {
+  const int D = kB / 4, Rc = 8, Rf = 2;   // 거친 탐색 ±32 px
+  // 거친 정렬: 4x4 평균 루마
+  std::vector<float> cs(D * D); for (int y = 0; y < D; ++y) for (int x = 0; x < D; ++x) { float a = 0; for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) a += lumaY(s, mode, gx0 + 4 * x + i, gy0 + 4 * y + j); cs[y * D + x] = a / 16.f; }
+  const int NW = D + 2 * Rc; std::vector<float> ns(NW * NW);
+  for (int y = 0; y < NW; ++y) for (int x = 0; x < NW; ++x) { float a = 0; for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) a += lumaY(nb, mode, gx0 + 4 * (x - Rc) + i, gy0 + 4 * (y - Rc) + j); ns[y * NW + x] = a / 16.f; }
+  float best = 1e30f; int bx = 0, by = 0;
+  for (int oy = -Rc; oy <= Rc; ++oy) for (int ox = -Rc; ox <= Rc; ++ox) { float sad = 0; for (int y = 0; y < D; ++y) for (int x = 0; x < D; ++x) sad += std::fabs(cs[y * D + x] - ns[(y + oy + Rc) * NW + x + ox + Rc]);
+    sad += 1e-3f * sad * (std::abs(ox) + std::abs(oy)); if (sad < best) { best = sad; bx = ox; by = oy; } }
+  // 정밀 정렬: 풀해상도 SSD (블록 중앙 64x64)
+  float bestF = 1e30f; int fx = 4 * bx, fy = 4 * by;
+  for (int dy = -4 - Rf; dy <= 4 + Rf; ++dy) for (int dx = -4 - Rf; dx <= 4 + Rf; ++dx) { int ox = 4 * bx + dx, oy = 4 * by + dy; float ssd = 0;
+    for (int y = 32; y < 96; y += 2) for (int x = 32; x < 96; x += 2) { float d = lumaY(nb, mode, gx0 + x + ox, gy0 + y + oy) - lumaY(s, mode, gx0 + x, gy0 + y); ssd += d * d; }
+    if (ssd < bestF) { bestF = ssd; fx = ox; fy = oy; } }
+  std::vector<float> a3[3]; load_block(s, mode, gx0, gy0, a3); load_block(nb, mode, gx0 + fx, gy0 + fy, b3);
+  double sumD[3] = { 0, 0, 0 }; for (int c = 0; c < 3; ++c) { for (int i = 0; i < kB * kB; ++i) { b3[c][i] -= a3[c][i]; sumD[c] += b3[c][i]; } }
+  for (int c = 0; c < 3; ++c) { float m = (float)(sumD[c] / (kB * kB)); for (int i = 0; i < kB * kB; ++i) b3[c][i] = (b3[c][i] - m) * 0.70710678f; }   // 밝기 차(플리커) 제거, 두 노이즈의 차 -> /sqrt(2)
+}
 template <class F> void parallel_for(int n, F f) {
   std::atomic<int> next(0); auto work = [&]() { for (;;) { int i = next.fetch_add(1); if (i >= n) break; f(i); } };
   unsigned nt = std::max(1u, std::thread::hardware_concurrency()); std::vector<std::thread> th; for (unsigned i = 1; i < nt; ++i) th.emplace_back(work); work(); for (auto& t : th) t.join();
@@ -199,14 +228,7 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
     { std::vector<float> cp[3] = { cur[0], cur[1], cur[2] }; block_cells(cp, cd.cl); cd.rtot = robust_total(cd.cl); cd.rtotC = robust_total_c(cd.cl); }
     block_band_sigmas(cur, cd.sg);
     float tot = 0; for (int b = 0; b < kBands; ++b) tot += cd.sg[0][b] * cd.sg[0][b]; cd.tot = std::sqrt(tot);
-    // 평탄도: 16x16 서브블록 평균의 평면 보정 잔차 분산 vs 화이트 노이즈 기대값
-    double m[64], sz = 0; int n = 0;
-    for (int by2 = 0; by2 < 8; ++by2) for (int bx2 = 0; bx2 < 8; ++bx2, ++n) { double a = 0; for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) a += pl[(by2 * 16 + y) * B + bx2 * 16 + x]; m[n] = a / 256.0; sz += m[n]; }
-    double mx = 3.5, mz = sz / 64; double cxx = 0, cxz = 0, cyz = 0;
-    for (int i = 0; i < 64; ++i) { double dx = (i % 8) - mx, dy = (i / 8) - mx; cxx += dx * dx; cxz += dx * (m[i] - mz); cyz += dy * (m[i] - mz); }
-    double ax = cxz / cxx, ay = cyz / cxx, vr = 0;
-    for (int i = 0; i < 64; ++i) { double dx = (i % 8) - mx, dy = (i / 8) - mx; double r = m[i] - mz - ax * dx - ay * dy; vr += r * r; }
-    cd.score = (float)(vr / 61.0 / std::max(1e-12, (double)cd.tot * cd.tot / 256.0));
+    cd.score = flat_score(pl, cd.tot);
   });
   std::vector<int> flat; for (int i = 0; i < nx * ny; ++i) if (cands[i].score < 4.f && cands[i].tot > 1e-6f) flat.push_back(i);
   const bool haveFlat = !flat.empty();
@@ -230,27 +252,12 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   // ---- 2) 시간 추정: 이웃 프레임과의 차이. 정지한(또는 정렬된) 장면 내용은 상쇄되고 노이즈만 남으므로 질감·주름에 오염되지 않는다.
   //  블록마다 이웃 프레임에서 정수 오프셋 정렬(1/4 해상도 SAD -> 풀해상도 SSD), 차이/sqrt(2) 의 대역별 sigma.
   //  정렬이 잘 안 된(움직임/서브픽셀) 블록은 같은 밝기대 안에서 잔차가 큰 쪽이므로 버린다.
-  const int useNb = std::min(nNb, 4), Rc = 8, Rf = 2;   // 거친 탐색 ±32 px
+  const int useNb = std::min(nNb, 4);
   struct TEnt { float tot, meanL, rtot, rtotC; int blk; float sg[3][kBands]; std::vector<float> cl[3][kBands]; };
   std::vector<TEnt> ents(nx * ny * useNb); std::vector<char> valid(ents.size(), 0);
   parallel_for(nx * ny * useNb, [&](int id) {
     const int blk = id % (nx * ny), ni = id / (nx * ny); const ImgRef& nb = nbs[ni]; const Cand& cd = cands[blk];
-    const int gx0 = cd.gx, gy0 = cd.gy, D = kB / 4;
-    // 거친 정렬: 4x4 평균 루마
-    std::vector<float> cs(D * D); for (int y = 0; y < D; ++y) for (int x = 0; x < D; ++x) { float a = 0; for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) a += lumaY(s, mode, gx0 + 4 * x + i, gy0 + 4 * y + j); cs[y * D + x] = a / 16.f; }
-    const int NW = D + 2 * Rc; std::vector<float> ns(NW * NW);
-    for (int y = 0; y < NW; ++y) for (int x = 0; x < NW; ++x) { float a = 0; for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) a += lumaY(nb, mode, gx0 + 4 * (x - Rc) + i, gy0 + 4 * (y - Rc) + j); ns[y * NW + x] = a / 16.f; }
-    float best = 1e30f; int bx = 0, by = 0;
-    for (int oy = -Rc; oy <= Rc; ++oy) for (int ox = -Rc; ox <= Rc; ++ox) { float sad = 0; for (int y = 0; y < D; ++y) for (int x = 0; x < D; ++x) sad += std::fabs(cs[y * D + x] - ns[(y + oy + Rc) * NW + x + ox + Rc]);
-      sad += 1e-3f * sad * (std::abs(ox) + std::abs(oy)); if (sad < best) { best = sad; bx = ox; by = oy; } }
-    // 정밀 정렬: 풀해상도 SSD (블록 중앙 64x64)
-    float bestF = 1e30f; int fx = 4 * bx, fy = 4 * by;
-    for (int dy = -4 - Rf; dy <= 4 + Rf; ++dy) for (int dx = -4 - Rf; dx <= 4 + Rf; ++dx) { int ox = 4 * bx + dx, oy = 4 * by + dy; float ssd = 0;
-      for (int y = 32; y < 96; y += 2) for (int x = 32; x < 96; x += 2) { float d = lumaY(nb, mode, gx0 + x + ox, gy0 + y + oy) - lumaY(s, mode, gx0 + x, gy0 + y); ssd += d * d; }
-      if (ssd < bestF) { bestF = ssd; fx = ox; fy = oy; } }
-    std::vector<float> a3[3], b3[3]; load_block(s, mode, gx0, gy0, a3); load_block(nb, mode, gx0 + fx, gy0 + fy, b3);
-    double sumD[3] = { 0, 0, 0 }; for (int c = 0; c < 3; ++c) { for (int i = 0; i < kB * kB; ++i) { b3[c][i] -= a3[c][i]; sumD[c] += b3[c][i]; } }
-    for (int c = 0; c < 3; ++c) { float m = (float)(sumD[c] / (kB * kB)); for (int i = 0; i < kB * kB; ++i) b3[c][i] = (b3[c][i] - m) * 0.70710678f; }   // 밝기 차(플리커) 제거, 두 노이즈의 차 -> /sqrt(2)
+    std::vector<float> b3[3]; aligned_diff(s, nb, mode, cd.gx, cd.gy, b3);
     TEnt& e = ents[id]; e.blk = blk; e.meanL = cd.meanL;
     { std::vector<float> cp[3] = { b3[0], b3[1], b3[2] }; block_cells(cp, e.cl); e.rtot = robust_total(e.cl); e.rtotC = robust_total_c(e.cl); }
     block_band_sigmas(b3, e.sg);
@@ -278,6 +285,74 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   if (info) for (int i = 0; i < 8; ++i) info->curveC[i] = tcvC[i];
   if (usedBlocks) { usedBlocks->clear(); std::vector<int> seen(nx * ny, 0); for (auto& e : sel) if (!seen[e.blk]++) { usedBlocks->push_back(cands[e.blk].gx); usedBlocks->push_back(cands[e.blk].gy); } }
   if (info) { float t = 0; for (int b = 0; b < kBands; ++b) t += out[0][b] * out[0][b]; info->temporal = true; info->blocks = (int)sel.size(); info->temporalTotal = std::sqrt(t); }
+  return true;
+}
+
+// ---------------------------------------------------------------- 노이즈가 가장 많은 지점 찾기
+// 프레임을 겹치지 않는 영역(256x256 = 128 블록 4개, 작은 프레임은 블록 1개)으로 나눠 루마 + 색차 노이즈 총량이 가장 큰 영역을 고른다.
+// 질감·가장자리·움직임을 노이즈로 오인하지 않도록 단일 프레임 값 S 와 이웃 프레임과의 정렬 차이 D 를 비교한다:
+//  노이즈는 프레임마다 독립이라 D = S 이고, 질감은 차이에서 사라져 D < S 이다. 정렬이 어긋난 가장자리는 셀마다 값이 크게 다르다(het).
+//  실촬영(F-log2 ISO 6400, RED 2클립): 노이즈뿐인 영역 D/S 0.9~1.2, het 1.3~1.5 / 질감 D/S 0.1~0.7, het 1.6~2.4.
+// 평탄도(flat_score)는 배경의 완만한 명암만으로도 크게 나와 이웃 프레임이 없을 때만 쓴다. 단일 프레임에서는 굵은 성분이 없는 가는 무늬를 노이즈와 구분하지 못한다.
+bool find_noisiest_cpu(const ImgRef& s, int mode, const ImgRef* nb, NoiseSpot& out) {
+  out = NoiseSpot(); const int B = kB, W = s.x2 - s.x1, H = s.y2 - s.y1; if (W < B || H < B) return false;
+  const int n1 = std::min(W, H) >= 4 * B ? 2 : 1, R = n1 * B, nBlk = n1 * n1, nx = std::min(W / R, 16), ny = std::min(H / R, 9), nReg = nx * ny;
+  auto regX = [&](int i) { return s.x1 + (nx > 1 ? (int)((long long)(i % nx) * (W - R) / (nx - 1)) : (W - R) / 2); };
+  auto regY = [&](int i) { return s.y1 + (ny > 1 ? (int)((long long)(i / nx) * (H - R) / (ny - 1)) : (H - R) / 2); };
+  struct Meas { float tot = 0, het = 0; };
+  auto measure = [](std::vector<float> cur[3]) { std::vector<float> cl[3][kBands]; block_cells(cur, cl); const float y = robust_total(cl), c = robust_total_c(cl); Meas m; m.tot = std::sqrt(y * y + c * c);
+    for (int b = 0; b < 2; ++b) m.het = std::max(m.het, pct_of(cl[0][b], 0.8f) / std::max(1e-9f, pct_of(cl[0][b], 0.2f))); return m; };
+  // 영역의 값 = 블록 값의 아래쪽 중앙값(블록 하나만 튀는 영역은 고르지 않는다), 이상 징후(het, 평탄도)는 가장 나쁜 블록
+  auto lowMedian = [&](const std::vector<float>& v, int reg) { std::vector<float> t(v.begin() + reg * nBlk, v.begin() + (reg + 1) * nBlk); std::sort(t.begin(), t.end()); return t[(nBlk - 1) / 2]; };
+  auto worstOf = [&](const std::vector<float>& v, int reg) { return *std::max_element(v.begin() + reg * nBlk, v.begin() + (reg + 1) * nBlk); };
+  auto take = [&](int i, float v, bool clean, bool temporal) { out.x1 = regX(i); out.y1 = regY(i); out.x2 = out.x1 + R; out.y2 = out.y1 + R; out.sigma = v; out.clean = clean; out.temporal = temporal; };
+  const int nAll = nReg * nBlk; std::vector<float> S(nAll), D(nAll), hetD(nAll), F(nAll);
+  auto bx = [&](int id) { return regX(id / nBlk) + (id % nBlk % n1) * B; }; auto by = [&](int id) { return regY(id / nBlk) + (id % nBlk / n1) * B; };
+  parallel_for(nAll, [&](int id) { std::vector<float> cur[3]; load_block(s, mode, bx(id), by(id), cur); S[id] = measure(cur).tot; });
+  std::vector<int> ord; for (int i = 0; i < nReg; ++i) { const float v = lowMedian(S, i); if (v > 1e-5f && std::isfinite(v)) ord.push_back(i); }   // 검은 띠·클리핑·깨진 화소 제외
+  if (ord.empty()) return false;
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) { return lowMedian(S, a) > lowMedian(S, b); });
+  if (nb) {
+    // 값은 min(S, D) 이므로 S 가 큰 순서로 확인하다가 S 가 지금까지의 최댓값보다 작아지면 끝낸다
+    float best = 0, loose = 0; int looseI = -1; const size_t step = 16;
+    for (size_t i0 = 0; i0 < ord.size() && lowMedian(S, ord[i0]) > best; i0 += step) {
+      const size_t n = std::min(step, ord.size() - i0);
+      parallel_for((int)n * nBlk, [&](int q) { const int id = ord[i0 + q / nBlk] * nBlk + q % nBlk; std::vector<float> d[3]; aligned_diff(s, *nb, mode, bx(id), by(id), d); const Meas m = measure(d); D[id] = m.tot; hetD[id] = m.het; });
+      bool moving = false;
+      for (size_t k = 0; k < n; ++k) { const int i = ord[i0 + k]; const float vs = lowMedian(S, i), vd = lowMedian(D, i), v = std::min(vs, vd); if (!(vd > 1e-3f * vs)) continue;
+        moving = true; if (worstOf(hetD, i) > 1.6f) continue;
+        if (vd >= 0.85f * vs) { if (v > best) { best = v; take(i, v, true, true); } } else if (v > loose) { loose = v; looseI = i; } }
+      if (!moving) break;   // 차이가 전혀 없으면 복제 프레임이다: 이 이웃으로는 확인할 수 없다
+    }
+    if (best > 0) return true;
+    if (looseI >= 0) { take(looseI, loose, false, true); return true; }   // 화면 전체가 질감: 차이 값은 여전히 노이즈를 잰 것이다
+  }
+  parallel_for(nAll, [&](int id) { std::vector<float> cur[3]; load_block(s, mode, bx(id), by(id), cur); const std::vector<float> pl = cur[0]; float sg[3][kBands]; block_band_sigmas(cur, sg);
+    float t = 0; for (int b = 0; b < kBands; ++b) t += sg[0][b] * sg[0][b]; F[id] = flat_score(pl, std::sqrt(t)); });
+  for (int i : ord) if (worstOf(F, i) < 4.f) { take(i, lowMedian(S, i), true, false); return true; }
+  int flattest = ord[0]; for (int i : ord) if (worstOf(F, i) < worstOf(F, flattest)) flattest = i;   // 평탄한 영역이 없으면 가장 평탄한 곳
+  take(flattest, lowMedian(S, flattest), false, false); return true;
+}
+// 지점의 노이즈 스펙트럼 + 프레임 전체에서 잰 밝기 곡선. 지점 하나로는 밝기별 곡선을 알 수 없다: 평평한 곡선을 쓰면 가장 큰 노이즈를 모든 밝기에 적용해
+// 노이즈가 적은 밝기(로그 촬영의 밝은 부분)의 디테일까지 지운다. 렌더는 sigma * curve(밝기) 를 쓰므로 다른 밝기는 프레임 전체에서 잰 노이즈 양을 유지하고,
+// 지점의 밝기에서는 곡선이 1 (= 지점에서 잰 양) 에 가까워지도록 올린다.
+bool analyze_spot_cpu(const ImgRef& s, int mode, const NoiseSpot& spot, float out[3][kBands], float curveOut[8], std::string& err, std::vector<int>* usedBlocks,
+                      const ImgRef* nbs, int nNb, ProfileInfo* info) {
+  float whole[3][kBands], own[8]; ProfileInfo wi, si; const int roi[4] = { spot.x1, spot.y1, spot.x2, spot.y2 };
+  if (!analyze_cpu(s, mode, whole, curveOut, err, nullptr, nullptr, nbs, nNb, &wi)) return false;
+  if (!analyze_cpu(s, mode, out, own, err, roi, usedBlocks, nbs, nNb, &si)) return false;
+  double sum = 0; for (int y = spot.y1; y < spot.y2; ++y) for (int x = spot.x1; x < spot.x2; ++x) sum += lumaY(s, mode, x, y);
+  const float L = std::min(1.f, std::max(0.f, (float)(sum * 0.57735027 / ((double)(spot.x2 - spot.x1) * (spot.y2 - spot.y1)))));
+  auto tot = [](const float sg[3][kBands], int c0, int c1) { double e = 0; for (int c = c0; c < c1; ++c) for (int b = 0; b < kBands; ++b) e += (double)sg[c][b] * sg[c][b]; return (float)std::sqrt(e); };
+  auto anchor = [&](float* cv, float wholeTot, float spotTot) {
+    if (!(spotTot > 1e-9f)) return;
+    const float t = L * 7.f, f = t - std::min(6, (int)t); const int i = std::min(6, (int)t); const float w[2] = { 1 - f, f }, wm = std::max(w[0], w[1]);
+    for (int k = 0; k < 8; ++k) cv[k] *= wholeTot / spotTot;
+    for (int k = 0; k < 2; ++k) cv[i + k] += w[k] / wm * std::max(0.f, 1.f - cv[i + k]);
+    for (int k = 0; k < 8; ++k) cv[k] = std::min(3.f, std::max(0.05f, cv[k]));
+  };
+  anchor(curveOut, tot(whole, 0, 1), tot(out, 0, 1)); anchor(wi.curveC, tot(whole, 1, 3), tot(out, 1, 3)); std::copy(wi.curveC, wi.curveC + 8, si.curveC);
+  if (info) *info = si;
   return true;
 }
 }  // namespace nr
