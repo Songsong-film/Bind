@@ -26,6 +26,7 @@ struct RenderJob {
   int rx1 = 0, ry1 = 0, rx2 = 0, ry2 = 0;   // 렌더 윈도우 (이미지 좌표)
   Params P;
   size_t tileBytes = (size_t)1536 << 20;     // 타일당 작업 메모리 상한
+  bool fullTile = false;                     // 검사용: 단계마다 필요한 범위만 계산하지 않고 타일 전체를 계산한다 (결과는 같아야 한다: tests/nr_region_test.cpp)
   TilePlanInfo* planOut = nullptr;           // 지정하면 렌더가 쓴 타일 계획을 돌려준다
 };
 

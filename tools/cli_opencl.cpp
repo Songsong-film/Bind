@@ -1,7 +1,7 @@
 // cli_opencl.cpp - bind_cli 용 OpenCL 실행 도우미. 장치 선택: 환경변수 BIND_CL_INDEX (장치 번호, 기본 0)
 //  BIND_CL_TYPE=gpu(기본)|cpu|all  : CI 처럼 GPU 가 없는 환경에서 pocl 같은 CPU 구현으로 커널을 검증할 때 cpu/all 사용
 #define CL_TARGET_OPENCL_VERSION 120
-#include "../src/nr_api.h"
+#include "kernel_times.h"
 #include <CL/cl.h>
 #include <chrono>
 #include <cstdio>
@@ -26,9 +26,12 @@ bool cli_render_opencl(const RenderJob& J0, std::string& err, int iters, std::ve
   size_t dbytes = (size_t)J.dst.rowBytes * (J.dst.y2 - J.dst.y1); cl_mem dm = nullptr;
   if (ok) { dm = clCreateBuffer(ctx, CL_MEM_READ_WRITE, dbytes, nullptr, &e); if (e) { ok = false; err = "GPU out of memory (output)"; } else { bufs.push_back(dm); J.dst.data = dm; } }
   std::unique_ptr<Backend> be; if (ok) { be = make_opencl_backend(q, err); ok = be != nullptr; }
+  TimedBackend* tm = nullptr; if (ok && kernel_times_on()) { tm = new TimedBackend(std::move(be), [q] { clFinish(q); }); be.reset(tm); }
   for (int i = -1; i < std::max(1, iters) && ok; ++i) {                    // i == -1: 워밍업(프로그램 빌드 포함)
     auto t0 = std::chrono::steady_clock::now(); ok = run_pipeline(*be, J, err); clFinish(q);
+    if (i < 0 && tm) tm->reset();
     if (i >= 0) ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
+  if (ok && tm) tm->print();
   if (ok) clEnqueueReadBuffer(q, dm, CL_TRUE, 0, dbytes, J0.dst.data, 0, nullptr, nullptr);
   be.reset(); for (auto m : bufs) clReleaseMemObject(m); clReleaseCommandQueue(q); clReleaseContext(ctx); return ok;
 }
