@@ -260,6 +260,22 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; } a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
 
+    // 단계마다 필요한 만큼만 계산한다: 출력(코어)에서 거꾸로 따라가며, 뒤 단계가 읽는 범위(코어 둘레 여유, px)까지만 실행한다. 결과는 타일 전체를 계산할 때와 같다.
+    // 움직임 찾기까지의 앞 단계는 타일 전체를 쓴다(벡터가 가리키는 곳이 정해져 있지 않다). 커널이 읽는 범위를 넓히면 여기도 함께 고쳐야 한다 (tests/nr_region_test.cpp 가 검사)
+    const int cx = J.fullTile ? 0 : x0 - ex0, cy = J.fullTile ? 0 : y0 - ey0, cw = J.fullTile ? ew : x1 - x0, ch = J.fullTile ? eh : y1 - y0;   // 코어의 타일 안 위치와 크기
+    auto launchG = [&](int kid, KArgs& a, int gx0, int gy0, int gx1, int gy1) {   // 격자 [gx0,gx1) x [gy0,gy1) 만 실행 (NR_OFS 가 있는 커널)
+      gx0 = std::max(0, gx0); gy0 = std::max(0, gy0); if (gx1 <= gx0 || gy1 <= gy0) return;
+      a.f[F_LOFS] = (float)(gx0 + 4096 * gy0); be.launch(kid, gx1 - gx0, gy1 - gy0, a, arena, arena, arena, arena); };
+    auto launchM = [&](int kid, KArgs& a, int mx, int my) { launchG(kid, a, cx - mx, cy - my, std::min(ew, cx + cw + mx), std::min(eh, cy + ch + my)); };   // 코어 + 여유 mx, my
+    const bool runS = P.spatial || P.sharpen, runNlm = P.nlm > 0 && P.spatial; const int levels = P.spatial ? kBands : 3, wRad = P.spatialHigh ? 2 : 1, nlmR = std::min(P.nlm, 8);
+    const int mFin = P.view >= 4 && P.view < 8 ? NR_NVR : 0;    // k_finish
+    const int mAcc = mFin + (useAI && runS ? NR_AI_R : 0);      // 공간 단계의 결과
+    const int mPre = mAcc + (dct ? 8 : 0);                      // DCT 위너의 입력
+    int mDet[kBands + 2] = {}, mLow[kBands + 2] = {};           // 레벨 j 의 상세 계수, 저주파(다음 레벨의 입력)
+    for (int j = levels, next = 0; j >= 1; --j) { const int st = 1 << (j - 1); mDet[j] = mPre + (w2 ? st : 0) + wRad * st; mLow[j] = std::max(mDet[j], next); next = mLow[j] + 2 * st; }
+    const int mSp = runS ? mLow[1] + 2 : mFin;                  // 웨이블릿의 입력 = NLM 의 출력
+    const int mTmp = runS ? mSp + std::max(3, runNlm ? nlmR + 6 : 0) : mFin;   // 시간 필터의 출력 (구조 게이트 3, NLM 탐색 + 가이드 블러 6)
+
     for (int s = 0; s < nU; ++s) {
       KArgs a = base(0); a.i[I_GX0] = ex0; a.i[I_GY0] = ey0; a.i[I_A] = oFr + 3 * s * px; setImg(a, I_SRC_F, fr[s]);
       be.launch(K_LOAD, ew, eh, a, arena, arena, fr[s].data, arena);
@@ -284,23 +300,22 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         b.i[I_A] = oD; b.i[I_B] = oGd + s2 * px; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
       }
     }
-    if (fine) for (int s = 0; s < nU; ++s) {                     // 한 장씩 노이즈 줄이기: 웨이블릿 수축만 (움직임과 일치 여부를 재는 용도라 이 정도면 충분하다)
+    // 먼 프레임(센터와의 간격 > tFar): 정지·느린 장면에서 평균할 프레임 수를 늘리는 용도. 기본 벡터 0 에서 패치가 맞는 화소만 쓰이고 모션 추정은 하지 않는다
+    int farMask = 0;
+    if (P.tFar > 0) for (int n = 1; n < nU; ++n) if (std::abs(frIdx[n] - J.centerIdx) > P.tFar) farMask |= 1 << (n - 1);
+    if (fine) for (int s = 0; s < nU; ++s) {                     // 한 장씩 노이즈 줄이기: 웨이블릿 수축만 (움직임과 일치 여부를 재는 용도라 이 정도면 충분하다). oT 는 시간 필터 전이라 비어 있다
+      if (s > 0 && ((farMask >> (s - 1)) & 1)) continue;        // 먼 프레임은 세밀한 모션을 쓰지 않는다
       int cur = s == 0 ? cenOff : oFr + 3 * s * px, nxt = oN; const int acc = oPR + 3 * s * px;
       for (int j = 1; j <= P.dvBands; ++j) {
         KArgs a = base(0); a.i[I_STEP] = 1 << (j - 1);
-        a.i[I_A] = cur; a.i[I_B] = oD; a.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
-        a.i[I_A] = oD; a.i[I_B] = nxt; a.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
-        KArgs d = base(0); d.i[I_A] = cur; d.i[I_B] = nxt; d.i[I_C] = oD; be.launch(K_SUB, ew, eh, d, arena, arena, arena, arena);
-        KArgs k = base(0); k.i[I_A] = oD; k.i[I_B] = acc; k.i[I_L] = nxt; k.i[I_RAD] = 1; k.i[I_STEP] = 1 << (j - 1); k.i[I_FIRST] = (j == 1);
+        a.i[I_A] = cur; a.i[I_B] = oT; a.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
+        a.i[I_A] = oT; a.i[I_B] = nxt; a.i[I_RAD] = 0; a.i[I_HASB] = 1; a.i[I_L] = cur; a.i[I_C] = oD; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
+        KArgs k = base(0); k.i[I_A] = oD; k.i[I_B] = acc; k.i[I_L] = nxt; k.i[I_RAD] = 1; k.i[I_STEP] = 1 << (j - 1); k.i[I_FIRST] = (j == 1); k.i[I_HASB] = (j == P.dvBands);
         for (int c = 0; c < 3; ++c) { k.f[F_T0 + c] = P.sigma[c][j - 1]; k.f[F_AMT + c] = P.dvAmt; }
         be.launch(K_SHRINK, ew, eh, k, arena, arena, arena, arena);
         cur = nxt; nxt = nxt == oN ? oO : oN;
       }
-      KArgs f = base(0); f.i[I_A] = acc; f.i[I_B] = cur; f.i[I_C] = acc; f.i[I_HASB] = 1; be.launch(K_SUB, ew, eh, f, arena, arena, arena, arena);
     }
-    // 먼 프레임(센터와의 간격 > tFar): 정지·느린 장면에서 평균할 프레임 수를 늘리는 용도. 기본 벡터 0 에서 패치가 맞는 화소만 쓰이고 모션 추정은 하지 않는다
-    int farMask = 0;
-    if (P.tFar > 0) for (int n = 1; n < nU; ++n) if (std::abs(frIdx[n] - J.centerIdx) > P.tFar) farMask |= 1 << (n - 1);
     if (useME) {                                                // 모션 추정: 1/4 해상도 거친 탐색 -> 풀해상도 정밀 탐색
       const int mrc = mv_radius_coarse(P);
       for (int s2 = 0; s2 < nU; ++s2) {
@@ -395,11 +410,14 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       if ((farMask >> (n - 1)) & 1) continue;
       const int out = oDV + (n - 1) * cw4 * ch4 * 2, tmp = oDV + nNb * cw4 * ch4 * 2;
       KArgs a = base(0); a.i[I_A] = oPR; a.i[I_B] = oPR + 3 * n * px; a.i[I_NBIDX] = n; a.f[F_INV] = inv[0]; a.i[I_BW] = bw; a.i[I_BH] = bh;
+      int mC = mTmp + 2 * NR_DVC, mIt[8];                        // 시간 필터가 이웃 칸까지 섞어 읽는다. 다듬기 한 번마다 I_STEP 칸 떨어진 벡터를 읽는다
+      for (int it = P.dvIter - 1; it >= 0; --it) { mIt[it] = mC; mC += NR_DVC * (it < P.dvIter - 2 ? 2 : 1); }
+      auto cells = [&](KArgs& k, int m) { launchG(K_DENSE, k, std::max(0, cx - m) / NR_DVC, std::max(0, cy - m) / NR_DVC, std::min(cw4, (cx + cw + m + NR_DVC - 1) / NR_DVC), std::min(ch4, (cy + ch + m + NR_DVC - 1) / NR_DVC)); };
       { KArgs z = a; z.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2; z.i[I_MVP] = fb ? oMVP + (n - 1) * bw * bh * 2 : 0; z.i[I_FL] = sub ? oFL + (n - 1) * bw * bh * 4 : 0; z.f[F_MEZERO] = P.dvZero; z.i[I_C] = (P.dvIter & 1) ? tmp : out;
-        be.launch(K_DENSE, cw4, ch4, z, arena, arena, arena, arena); }
+        cells(z, mC); }
       for (int it = 0; it < P.dvIter; ++it) {
         KArgs r = a; r.i[I_FIRST] = 1; r.i[I_STEP] = it < P.dvIter - 2 ? 2 : 1; r.f[F_FLLAM] = P.dvLam; r.f[F_FLSTEP] = P.dvLs; const bool toOut = ((P.dvIter - it) & 1) != 0;
-        r.i[I_M] = toOut ? tmp : out; r.i[I_C] = toOut ? out : tmp; be.launch(K_DENSE, cw4, ch4, r, arena, arena, arena, arena);
+        r.i[I_M] = toOut ? tmp : out; r.i[I_C] = toOut ? out : tmp; cells(r, mIt[it]);
       }
     }
     const int oLT = oFL + nNb * bw * bh * 4, oLTS = oLT + nNb * bw * bh * 4;   // 조명 변화 보정: 이웃마다 블록당 4값, 그 뒤 임시 평면 둘 (oD 의 남은 자리)
@@ -442,41 +460,49 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
       a.f[F_TCD0] = P.tcD0; a.f[F_TCINV] = P.tcW > 0.f ? 1.f / P.tcW : 0.f; a.f[F_TCMV] = P.tcMv;
       if (fine) { a.i[I_PR] = oPR; a.i[I_DV] = oDV; a.f[F_DVT] = P.dvT; a.f[F_DVF] = P.dvF; }
-      be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
+      // 넓은 영역 검사의 칸 평균 평면: 시간 필터가 끝날 때까지 비어 있는 작업 평면(oO, oS, oDB 는 붙어 있고 oN 은 따로)에 둔다. 자리가 모자라면(프레임이 많으면) 커널이 직접 평균한다
+      const int wm1 = w2 ? 7 : 4;
+      if (tg && P.twW > 0.f && nU <= wm1 + 3) {
+        a.i[I_WM] = oO; a.i[I_WM2] = oN; a.i[I_WMN] = wm1;
+        for (int s = 0; s < nU; ++s) { KArgs m = base(0); m.i[I_FIRST] = 1; m.i[I_A] = oGd + s * px; m.i[I_B] = s < wm1 ? oO + s * px : oN + (s - wm1) * px; be.launch(K_DS, ew, eh, m, arena, arena, arena, arena); }
+      }
+      launchM(K_TEMPORAL, a, mTmp, mTmp);
     }
     if (dct || useAI) {                                       // DCT 위너와 AI 보정의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
-      KArgs c = base(0); c.i[I_FIRST] = 0; c.i[I_A] = oT; c.i[I_L] = oCL; be.launch(K_DCTW, ew, eh, c, arena, arena, arena, arena);
+      KArgs c = base(0); c.i[I_FIRST] = 0; c.i[I_A] = oT; c.i[I_L] = oCL; launchM(K_DCTW, c, mPre, mPre);
     }
     if (P.spatial || P.sharpen) {   // 국소 SNR 게이트: 디테일이 뚜렷한 곳은 공간 NR을 약하게
-      KArgs st = base(0); st.i[I_A] = oT; st.i[I_G] = oG; st.i[I_S] = oS; st.f[F_SIGY] = P.sig0[0]; be.launch(K_STRUCT, ew, eh, st, arena, arena, arena, arena);
+      KArgs st = base(0); st.i[I_A] = oT; st.i[I_G] = oG; st.i[I_S] = oS; st.f[F_SIGY] = P.sig0[0]; launchM(K_STRUCT, st, mSp, mSp);
     }
     int stageOff = oT, spareOff = oO;                          // 시간 필터 결과가 놓인 평면 그룹 / 여유 그룹
-    if (P.nlm > 0 && P.spatial) {                              // 공간 NLM (미세~중간 스케일 노이즈)
+    if (runNlm) {                              // 공간 NLM (미세~중간 스케일 노이즈)
       // 가이드: 시간 필터 결과의 루마를 레벨 2 까지 흐린 평면(oN 의 Y). 5x5 패치로는 노이즈에 묻히는 완만한 구조(어두운 주름, 그라데이션)를 지킨다.
-      { KArgs b = base(0); b.i[I_NCH] = 1;
-        b.i[I_STEP] = 1; b.i[I_A] = oT; b.i[I_B] = oD; b.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
-        b.i[I_A] = oD; b.i[I_B] = oN; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
-        b.i[I_STEP] = 2; b.i[I_A] = oN; b.i[I_B] = oD; b.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
-        b.i[I_A] = oD; b.i[I_B] = oN; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena); }
+      { KArgs b = base(0); b.i[I_NCH] = 1; const int mG = mSp + nlmR;
+        b.i[I_STEP] = 1; b.i[I_A] = oT; b.i[I_B] = oD; b.i[I_RAD] = 1; launchM(K_BLUR, b, mG + 4, mG + 6);
+        b.i[I_A] = oD; b.i[I_B] = oN; b.i[I_RAD] = 0; launchM(K_BLUR, b, mG + 4, mG + 4);
+        b.i[I_STEP] = 2; b.i[I_A] = oN; b.i[I_B] = oD; b.i[I_RAD] = 1; launchM(K_BLUR, b, mG, mG + 4);
+        b.i[I_A] = oD; b.i[I_B] = oN; b.i[I_RAD] = 0; launchM(K_BLUR, b, mG, mG); }
       KArgs a = base(0); a.i[I_GUIDE] = P.nlmGuide > 0.f ? oN : 0;
       for (int r = 0; r < 8; ++r) a.f[F_GD0 + r] = K.gD0[r];
-      a.f[F_GH] = P.nlmGuide > 0.f ? P.nlmGuide / std::max(1e-4f, K.gSD) : 0.f; a.i[I_A] = oT; a.i[I_B] = oO; a.i[I_G] = oG; a.i[I_S] = oS; a.i[I_RAD] = std::min(P.nlm, 8); a.f[F_SIGY] = P.sig0[0];
+      a.f[F_GH] = P.nlmGuide > 0.f ? P.nlmGuide / std::max(1e-4f, K.gSD) : 0.f; a.i[I_A] = oT; a.i[I_B] = oO; a.i[I_G] = oG; a.i[I_S] = oS; a.i[I_RAD] = nlmR; a.f[F_SIGY] = P.sig0[0];
       a.f[F_NLMH] = P.nlmH * (nsdW / std::max(0.05f, K.nSD)); for (int r = 0; r < 8; ++r) a.f[F_ND0 + r] = K.nD0[r];
       for (int c = 0; c < 3; ++c) a.f[F_AMT + c] = std::min(1.f, P.sAmtC[c]);
       for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
       a.f[F_NCT] = P.ncT; a.f[F_NCW] = P.ncW;
-      be.launch(K_NLM, ew, eh, a, arena, arena, arena, arena); stageOff = oO; spareOff = oT;
+      const int mQ = mSp + nlmR, nx1 = std::min(ew, cx + cw + mSp);
+      if (P.ncW > 0.f) { a.i[I_FIRST] = 1; a.i[I_C] = oD; launchM(K_NLM, a, mQ, mQ); a.i[I_FIRST] = 0; }   // 색차의 이웃 평균 2장
+      launchG(K_NLM, a, std::max(0, cx - mSp) / NR_NLW, cy - mSp, (nx1 + NR_NLW - 1) / NR_NLW, std::min(eh, cy + ch + mSp)); stageOff = oO; spareOff = oT;
     }
     // 공간 필터 + 샤프닝
-    const bool runS = P.spatial || P.sharpen; const int levels = P.spatial ? kBands : 3;
     int curOff = stageOff, nxtOff = oN, resOff = stageOff, accOff = spareOff;
     if (runS) {
       for (int j = 1; j <= levels; ++j) {
         KArgs a = base(0); a.i[I_STEP] = 1 << (j - 1);
-        a.i[I_A] = curOff; a.i[I_B] = oD; a.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
-        a.i[I_A] = oD; a.i[I_B] = nxtOff; a.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
-        KArgs s = base(0); s.i[I_A] = curOff; s.i[I_B] = nxtOff; s.i[I_C] = oD; be.launch(K_SUB, ew, eh, s, arena, arena, arena, arena);
-        KArgs h = base(0); h.i[I_A] = oD; h.i[I_B] = accOff; h.i[I_G] = oG; h.i[I_S] = oS; h.i[I_L] = nxtOff; h.i[I_RAD] = P.spatialHigh ? 2 : 1; h.i[I_STEP] = 1 << (j - 1); h.i[I_FIRST] = (j == 1); h.i[I_NOOVER] = P.noOver;
+        const int st = 1 << (j - 1), mL = mLow[j], oH = w2 ? oDB : oD;   // oDB 는 이 레벨의 오라클을 쓰기 전이라 비어 있다: 상세 계수를 세로 블러와 한 번에 구한다
+        a.i[I_A] = curOff; a.i[I_B] = oH; a.i[I_RAD] = 1; launchM(K_BLUR, a, mL, mL + 2 * st);
+        a.i[I_A] = oH; a.i[I_B] = nxtOff; a.i[I_RAD] = 0; if (w2) { a.i[I_HASB] = 1; a.i[I_L] = curOff; a.i[I_C] = oD; } launchM(K_BLUR, a, mL, mL);
+        if (!w2) { KArgs s = base(0); s.i[I_A] = curOff; s.i[I_B] = nxtOff; s.i[I_C] = oD; launchM(K_SUB, s, mDet[j], mDet[j]); }
+        KArgs h = base(0); h.i[I_A] = oD; h.i[I_B] = accOff; h.i[I_G] = oG; h.i[I_S] = oS; h.i[I_L] = nxtOff; h.i[I_RAD] = wRad; h.i[I_STEP] = 1 << (j - 1); h.i[I_FIRST] = (j == 1); h.i[I_NOOVER] = P.noOver;
         for (int c = 0; c < 3; ++c) {
           h.f[F_T0 + c] = P.sigma[c][j - 1] * P.sLevelC[c] * P.sLevelB[j - 1];
           h.f[F_AMT + c] = P.spatial ? std::min(1.f, P.sAmtC[c] * (c == 0 ? P.sAmtB[j - 1] : P.sAmtBC[j - 1]) * ((P.nlm > 0 && j <= P.nlmSkipBands) ? 0.f : 1.f)) : 0.f;
@@ -484,29 +510,32 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         }
         if (w2) {   // 2단계(오라클 위너): 1단계 수축 결과를 오라클 계수로 oDB 에 쓰고, 같은 레벨의 원래 계수에 위너 이득을 다시 계산
           KArgs o = h; o.i[I_B] = oDB; o.i[I_FIRST] = 1; for (int c = 0; c < 3; ++c) o.f[F_SH + c] = 0.f;
-          be.launch(K_SHRINK, ew, eh, o, arena, arena, arena, arena);
+          launchM(K_SHRINK, o, mPre + st, mPre + st);
           KArgs w = h; w.i[I_C] = oDB; w.i[I_RAD] = 1; w.i[I_HASB] = (P.nlm > 0 && j <= P.nlmSkipBands) ? 1 : 0; w.f[F_W2K] = P.w2k; w.f[F_W2GATE] = P.w2gate;
           for (int c = 0; c < 3; ++c) w.f[F_AMT + c] = std::min(1.f, P.sAmtC[c] * (c == 0 ? P.sAmtB[j - 1] : P.sAmtBC[j - 1]));
-          be.launch(K_WIEN2, ew, eh, w, arena, arena, arena, arena);
-        } else be.launch(K_SHRINK, ew, eh, h, arena, arena, arena, arena);
+          launchM(K_WIEN2, w, mPre, mPre);
+        } else launchM(K_SHRINK, h, mPre, mPre);
         std::swap(curOff, nxtOff);                              // 다음 레벨 입력 = 이번 레벨의 저주파
       }
       resOff = curOff;
       if (dct) {   // 8x8 DCT 위너: 파일럿 = 지금까지의 결과(accOff + resOff), 입력 = 시간 필터 결과(oCL). 누적은 oD(3) + 가중치 nxtOff(레벨 루프가 끝나 비어 있음, 1 평면), 구조 게이트 oS, 결과는 accOff 에 (resOff 를 뺀 값으로) 쓴다
         KArgs d = base(0); d.i[I_A] = oCL; d.i[I_B] = accOff; d.i[I_C] = resOff; d.i[I_G] = oG; d.i[I_L] = oD; d.i[I_S] = nxtOff; d.i[I_M] = oS;
-        d.i[I_FIRST] = 1; be.launch(K_DCTW, ew, eh, d, arena, arena, arena, arena);
+        d.i[I_FIRST] = 1; launchM(K_DCTW, d, mAcc, mAcc);
         const int st = P.dctStep; d.i[I_FIRST] = 2; d.i[I_STEP] = st;
         d.f[F_DCTK] = P.dctK; d.f[F_DCTB] = P.dctBeta; d.f[F_DCTLOW] = P.dctLow; d.f[F_DCTR] = P.dctR; d.f[F_DCTRA] = P.dctRA; d.f[F_DCTRG] = P.dctRG;
         for (int c = 0; c < 3; ++c) { d.f[F_AMT + c] = std::min(1.f, P.sAmtC[c]); for (int k = 0; k < 36; ++k) d.f[F_DCTS + c * 36 + k] = K.dctS[c][k]; }
-        for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy; be.launch(K_DCTW, (ew + 15) / 8, (eh + 15) / 8, d, arena, arena, arena, arena); }
-        d.i[I_FIRST] = 3; be.launch(K_DCTW, ew, eh, d, arena, arena, arena, arena);
+        for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy; 
+          // 블록 k 의 왼쪽 위 = o - 8 + st + 8k: 결과 영역에 걸치는 블록만
+          const int bx = 8 - st - ox, by = 8 - st - oy; launchG(K_DCTW, d, std::max(0, cx - mAcc + bx - 7) / 8, std::max(0, cy - mAcc + by - 7) / 8, (std::min(ew, cx + cw + mAcc) + bx + 7) / 8, (std::min(eh, cy + ch + mAcc) + by + 7) / 8); }
+        d.i[I_FIRST] = 3; launchM(K_DCTW, d, mAcc, mAcc);
       }
     }
     if (useAI && runS) {   // AI 보정: 띠마다 특징 -> U-Net -> 보정(노이즈 std 단위 x sigma x 세기)을 oD 에 모은 뒤 결과(accOff)에 더한다
-      const int sw = (ew + 3) & ~3; int buf[3][2]; size_t bo = offAiS;   // 단계 l 의 두 버퍼: 합성곱마다 번갈아 쓰고, 내려가기 직전 결과는 올라올 때 더할 때까지 그대로 둔다
+      // 망이 한 화소에서 보는 반경이 31 이라 결과 영역 둘레 NR_AI_PAD 까지만 넣는다 (4 px 격자는 타일 원점 기준 그대로)
+      const int ax0 = std::max(0, cx - mFin - NR_AI_PAD) & ~3, ax1 = std::min((ew + 3) & ~3, (cx + cw + mFin + NR_AI_PAD + 3) & ~3), sw = ax1 - ax0, ay0 = std::max(0, cy - mFin) & ~3, ay1 = std::min(eh, cy + ch + mFin); int buf[3][2]; size_t bo = offAiS;   // 단계 l 의 두 버퍼: 합성곱마다 번갈아 쓰고, 내려가기 직전 결과는 올라올 때 더할 때까지 그대로 둔다
       for (int l = 0; l < 3; ++l) for (int q = 0; q < 2; ++q) { buf[l][q] = (int)bo; bo += (size_t)kAiCh[l] * (sw >> l) * (NR_AI_STRIP >> l); }
-      for (int r0 = -NR_AI_PAD; r0 + NR_AI_PAD < eh; r0 += NR_AI_STRIP - 2 * NR_AI_PAD) {
-        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OY] = r0;
+      for (int r0 = ay0 - NR_AI_PAD; r0 + NR_AI_PAD < ay1; r0 += NR_AI_STRIP - 2 * NR_AI_PAD) {
+        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OX] = ax0; fa.i[I_OY] = r0;
         for (int c = 0; c < 3; ++c) fa.f[F_AIS0 + c] = P.sig0[c];
         be.launch(K_AI, sw, NR_AI_STRIP, fa, arena, arena, arena, arena);
         int lv = 0, cur = 0, skip[3] = {};
@@ -517,9 +546,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
           be.launch(K_AI, sw >> lv, (NR_AI_STRIP >> lv) * ((L.cout + NR_AI_G - 1) / NR_AI_G), cv, arena, arena, arena, arena);
         }
         KArgs fo = fa; fo.i[I_FIRST] = 3; fo.i[I_AIIN] = buf[0][cur]; fo.i[I_AIOUT] = oD; fo.f[F_AIAMT] = P.aiAmt;
-        be.launch(K_AI, ew, NR_AI_STRIP, fo, arena, arena, arena, arena);
+        be.launch(K_AI, std::min(sw, ew - ax0), NR_AI_STRIP, fo, arena, arena, arena, arena);
       }
-      KArgs s = base(0); s.i[I_A] = accOff; s.i[I_B] = oD; s.i[I_C] = accOff; s.i[I_HASB] = 1; be.launch(K_SUB, ew, eh, s, arena, arena, arena, arena);
+      KArgs s = base(0); s.i[I_A] = accOff; s.i[I_B] = oD; s.i[I_C] = accOff; s.i[I_HASB] = 1; launchM(K_SUB, s, mFin, mFin);
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
     if (P.view == 8) { f.i[I_B] = oT; f.i[I_G] = oG; }
