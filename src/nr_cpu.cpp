@@ -14,7 +14,7 @@
 namespace nr {
 namespace {
 typedef void (*KFn)(int, int, float*, const char*, const char*, char*, const KArgs&);
-const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred, k_dctw, k_dbstat, k_dbfin, k_deblock, k_ai, k_light, k_flow };
+const KFn kTable[K_COUNT] = { k_load, k_stats, k_statfin, k_dust, k_ds, k_mec, k_mef, k_temporal, k_blur, k_sub, k_shrink, k_struct, k_nlm, k_finish, k_wien2, k_mvpred, k_dctw, k_dbstat, k_dbfin, k_deblock, k_ai, k_light, k_flow, k_dense };
 
 struct HostPool {   // 큰 버퍼 재사용 (정책: nr_bufcache.h)
   std::mutex m; FreeList<float*> cache; std::map<float*, size_t> sizes;
@@ -44,7 +44,7 @@ public:
   void launch(int kid, int w, int h, KArgs& a, void* arena, void* sC, void* sF, void* dst) override {
     a.i[I_W] = w; a.i[I_H] = h; KFn fn = kTable[kid]; const KArgs& ka = a;
     unsigned nt = std::max(1u, std::thread::hardware_concurrency());
-    if ((long long)w * h < 4096) nt = 1;
+    if ((long long)w * h < 4096 && kid != K_STATS) nt = 1;   // k_stats: 한 줄이 표본 한 행 전체라 줄 수가 적어도 나눌 만하다
     static const bool avx2 = cpu_has_avx2() && !std::getenv("BIND_NO_AVX2");
     const bool conv = avx2 && kid == K_AI && (a.i[I_FIRST] == 2 || a.i[I_FIRST] == 4 || a.i[I_FIRST] == 5);
     std::atomic<int> next(0); const int chunk = 4;

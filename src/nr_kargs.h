@@ -6,7 +6,7 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 /* per-frame statistics layout (floats): one sample row = sums of d, d^2 (3+3) + two patch-distance histograms; the per-frame info table follows the rows */
 #define NR_MAXNB 24   /* most neighbour frames (2 x kMaxR) */
 #define NR_HBINS 16
-#define NR_STATROW (6 + 4 * NR_HBINS)   /* + own high-pass energy histograms of the centre and of the frame */
+#define NR_STATROW (6 + 5 * NR_HBINS)   /* + own high-pass energy histograms of the centre and of the frame + the guide distance after motion alignment */
 #define NR_INFO_STRIDE 8    /* info[f*8]: 0 = frame unused, else noise-scale of the raw patch distance (>= 1); +1..3 flicker offsets; +4 noise-scale of the guide distance; +5 weight factor from the frame's own noise level; +6 its noise power relative to the centre (centre row +5: median of these over all frames); +7 moving fraction (guide distance at the zero vector far beyond noise) */
 
 /* integer slots */
@@ -146,6 +146,12 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define NR_MVG_TOP 8    /* Misra-Gries counters */
 #define NR_MVG_SCR (1 + NR_MVG_NC * 2 + NR_MVG_NC * NR_MVG_CH * 3)   /* scratch floats (modes 2-4), then 4 more for modes 6-7 */
 #define NR_MVG_SCR5 ((2 * NR_MVG_DSR + 1) * (2 * NR_MVG_DSR + 1) * 3)   /* scratch floats (mode 5) */
+/* fine motion (k_dense and its use in k_temporal): every frame denoised by itself first, then a vector per 4x4 cell */
+#define I_PR I_B          /* k_temporal: denoised frames (3 planes per frame, centre first), 0 = off */
+#define I_DV I_S          /* k_temporal: vectors, all neighbours: n * cells * 2 */
+#define F_DVT F_T0        /* k_temporal: weight = 1 / (1 + mismatch / F_DVT)^2, mismatch in noise variances */
+#define F_DVF (F_T0 + 1)  /* k_temporal: mismatch taken for what is left of the noise */
+#define NR_DVC 4          /* cell size (px) */
 #define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
 #define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */
@@ -191,5 +197,5 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_AIAMT F_AMOUNT  /* strength of the correction 0..1 */
 
 /* kernel ids (order must match name tables) */
-enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_AI, K_LIGHT, K_FLOW, K_COUNT };
+enum { K_LOAD = 0, K_STATS, K_STATFIN, K_DUST, K_DS, K_MEC, K_MEF, K_TEMPORAL, K_BLUR, K_SUB, K_SHRINK, K_STRUCT, K_NLM, K_FINISH, K_WIEN2, K_MVPRED, K_DCTW, K_DBSTAT, K_DBFIN, K_DEBLOCK, K_AI, K_LIGHT, K_FLOW, K_DENSE, K_COUNT };
 #endif

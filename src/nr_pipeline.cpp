@@ -155,7 +155,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   if (rw <= 0 || rh <= 0) return true;
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
-  const int planes = nvOnly ? 3 : 3 * nU + 19 + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
+  const bool fine = P.fineMotion && P.motionRange > 0 && nNb > 0;   // 세밀한 모션: 한 장씩 노이즈를 줄인 프레임(3평면씩)과 4x4 화소 벡터
+  const int planes = nvOnly ? 3 : 3 * nU + 19 + (fine ? 3 * nU + nNb / 8 + 2 : 0) + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
   const bool useME = P.motionRange > 0 && nNb > 0;
   const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
@@ -253,7 +254,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oMVB = oD, oMVBC = oMVB + nNb * bw * bh * 2, oMVK = oMVBC + cbw * cbh * 2, oMVP = oMVK + bw * bh * 2;
     const int oMVG = oMVP + nNb * bw * bh * 2, oMVGS = oMVG + nNb * 4;   // 타일 지배 모션 (이웃마다 gx, gy, valid, -), 그 계산용 임시 공간
     if (fb && oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5 + bw * bh > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
-    const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oEnd = oGd + (tg ? nU * px : 0);
+    const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oPR = oGd + (tg ? nU * px : 0);
+    const int cw4 = (ew + NR_DVC - 1) / NR_DVC, ch4 = (eh + NR_DVC - 1) / NR_DVC, oDV = oPR + (fine ? 3 * nU * px : 0), oEnd = oDV + (fine ? (nNb + 1) * cw4 * ch4 * 2 : 0);   // 벡터: 이웃마다 하나 + 임시 하나
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; } a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
@@ -281,6 +283,20 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         KArgs b = base(0); b.i[I_NCH] = 1; b.i[I_STEP] = 1; b.i[I_A] = s2 == 0 ? cenOff : oFr + 3 * s2 * px; b.i[I_B] = oD; b.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
         b.i[I_A] = oD; b.i[I_B] = oGd + s2 * px; b.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, b, arena, arena, arena, arena);
       }
+    }
+    if (fine) for (int s = 0; s < nU; ++s) {                     // 한 장씩 노이즈 줄이기: 웨이블릿 수축만 (움직임과 일치 여부를 재는 용도라 이 정도면 충분하다)
+      int cur = s == 0 ? cenOff : oFr + 3 * s * px, nxt = oN; const int acc = oPR + 3 * s * px;
+      for (int j = 1; j <= P.dvBands; ++j) {
+        KArgs a = base(0); a.i[I_STEP] = 1 << (j - 1);
+        a.i[I_A] = cur; a.i[I_B] = oD; a.i[I_RAD] = 1; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
+        a.i[I_A] = oD; a.i[I_B] = nxt; a.i[I_RAD] = 0; be.launch(K_BLUR, ew, eh, a, arena, arena, arena, arena);
+        KArgs d = base(0); d.i[I_A] = cur; d.i[I_B] = nxt; d.i[I_C] = oD; be.launch(K_SUB, ew, eh, d, arena, arena, arena, arena);
+        KArgs k = base(0); k.i[I_A] = oD; k.i[I_B] = acc; k.i[I_L] = nxt; k.i[I_RAD] = 1; k.i[I_STEP] = 1 << (j - 1); k.i[I_FIRST] = (j == 1);
+        for (int c = 0; c < 3; ++c) { k.f[F_T0 + c] = P.sigma[c][j - 1]; k.f[F_AMT + c] = P.dvAmt; }
+        be.launch(K_SHRINK, ew, eh, k, arena, arena, arena, arena);
+        cur = nxt; nxt = nxt == oN ? oO : oN;
+      }
+      KArgs f = base(0); f.i[I_A] = acc; f.i[I_B] = cur; f.i[I_C] = acc; f.i[I_HASB] = 1; be.launch(K_SUB, ew, eh, f, arena, arena, arena, arena);
     }
     // 먼 프레임(센터와의 간격 > tFar): 정지·느린 장면에서 평균할 프레임 수를 늘리는 용도. 기본 벡터 0 에서 패치가 맞는 화소만 쓰이고 모션 추정은 하지 않는다
     int farMask = 0;
@@ -375,6 +391,17 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         prev[side] = n;
       }
     }
+    if (fine) for (int n = 1; n < nU; ++n) {                     // 세밀한 모션: 블록 벡터에서 시작해 이웃 칸과 겨루고 소수점까지 다듬기를 되풀이
+      if ((farMask >> (n - 1)) & 1) continue;
+      const int out = oDV + (n - 1) * cw4 * ch4 * 2, tmp = oDV + nNb * cw4 * ch4 * 2;
+      KArgs a = base(0); a.i[I_A] = oPR; a.i[I_B] = oPR + 3 * n * px; a.i[I_NBIDX] = n; a.f[F_INV] = inv[0]; a.i[I_BW] = bw; a.i[I_BH] = bh;
+      { KArgs z = a; z.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2; z.i[I_MVP] = fb ? oMVP + (n - 1) * bw * bh * 2 : 0; z.i[I_FL] = sub ? oFL + (n - 1) * bw * bh * 4 : 0; z.f[F_MEZERO] = P.dvZero; z.i[I_C] = (P.dvIter & 1) ? tmp : out;
+        be.launch(K_DENSE, cw4, ch4, z, arena, arena, arena, arena); }
+      for (int it = 0; it < P.dvIter; ++it) {
+        KArgs r = a; r.i[I_FIRST] = 1; r.i[I_STEP] = it < P.dvIter - 2 ? 2 : 1; r.f[F_FLLAM] = P.dvLam; r.f[F_FLSTEP] = P.dvLs; const bool toOut = ((P.dvIter - it) & 1) != 0;
+        r.i[I_M] = toOut ? tmp : out; r.i[I_C] = toOut ? out : tmp; be.launch(K_DENSE, cw4, ch4, r, arena, arena, arena, arena);
+      }
+    }
     const int oLT = oFL + nNb * bw * bh * 4, oLTS = oLT + nNb * bw * bh * 4;   // 조명 변화 보정: 이웃마다 블록당 4값, 그 뒤 임시 평면 둘 (oD 의 남은 자리)
     const bool lt = P.light > 0.f && nNb > 0 && oLTS + 2 * bw * bh * 4 <= oD + 3 * px;
     if (lt) for (int n = 1; n < nU; ++n) {
@@ -414,6 +441,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW;
         a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
       a.f[F_TCD0] = P.tcD0; a.f[F_TCINV] = P.tcW > 0.f ? 1.f / P.tcW : 0.f; a.f[F_TCMV] = P.tcMv;
+      if (fine) { a.i[I_PR] = oPR; a.i[I_DV] = oDV; a.f[F_DVT] = P.dvT; a.f[F_DVF] = P.dvF; }
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
     if (dct || useAI) {                                       // DCT 위너와 AI 보정의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
