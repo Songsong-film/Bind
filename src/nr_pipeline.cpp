@@ -413,6 +413,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       a.f[F_LF] = P.localFlicker; a.f[F_AMOUNT] = P.tAmount; a.f[F_MVSKIP] = P.mvSkip; a.f[F_PEN] = 0.3f * (K.tSD / tsdW);
       if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW;
         a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
+      a.f[F_TCD0] = P.tcD0; a.f[F_TCINV] = P.tcW > 0.f ? 1.f / P.tcW : 0.f; a.f[F_TCMV] = P.tcMv;
       be.launch(K_TEMPORAL, ew, eh, a, arena, arena, arena, arena);
     }
     if (dct || useAI) {                                       // DCT 위너와 AI 보정의 입력: 시간 필터 결과를 oCL 에 보관 (oT 는 공간 단계가 덮어쓴다. oCL 은 먼지 제거 평면이라 시간 필터 뒤에는 비어 있다)
@@ -434,6 +435,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       a.f[F_GH] = P.nlmGuide > 0.f ? P.nlmGuide / std::max(1e-4f, K.gSD) : 0.f; a.i[I_A] = oT; a.i[I_B] = oO; a.i[I_G] = oG; a.i[I_S] = oS; a.i[I_RAD] = std::min(P.nlm, 8); a.f[F_SIGY] = P.sig0[0];
       a.f[F_NLMH] = P.nlmH * (nsdW / std::max(0.05f, K.nSD)); for (int r = 0; r < 8; ++r) a.f[F_ND0 + r] = K.nD0[r];
       for (int c = 0; c < 3; ++c) a.f[F_AMT + c] = std::min(1.f, P.sAmtC[c]);
+      for (int k = 0; k < 3; ++k) a.f[F_INV + k] = inv[k];
+      a.f[F_NCT] = P.ncT; a.f[F_NCW] = P.ncW;
       be.launch(K_NLM, ew, eh, a, arena, arena, arena, arena); stageOff = oO; spareOff = oT;
     }
     // 공간 필터 + 샤프닝

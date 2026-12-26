@@ -87,9 +87,14 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_TSKIP 37   /* temporal: distance above which the motion search runs */
 #define F_TSD 38     /* temporal: std of the pure-noise patch distance */
 #define F_MEZERO 39  /* motion estimation: extra cost of any non-zero vector (keeps noise from inventing motion in static areas) */
-#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 50..55 free */
+#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 55 free */
 #define F_TWD0 48    /* temporal: tolerated wide guide distance (nr_distWide: pure-noise mean + ofs * sd) */
 #define F_TWINVT 49  /* temporal: 1 / weight falloff of the wide guide distance, 0 = check off */
+#define F_TCD0 50    /* temporal: tolerated 3x3 patch distance of one chroma channel (pure noise = 2) */
+#define F_TCINV 51   /* temporal: 1 / weight falloff of that distance, 0 = chroma check off */
+#define F_TCMV 52    /* temporal: an offset above this (px) counts as motion: the chroma check runs only where the picture moves */
+#define F_NCT 53     /* NLM: tolerated chroma difference (sum of both channels, residual noise variances) */
+#define F_NCW 54     /* NLM: weight sharpness of that difference, 0 = chroma check off */
 #define F_GH 56      /* NLM guide: weight sharpness */
 #define F_W2GATE 57  /* 2nd pass: structure-gate protection 0..1 */
 #define F_W2K 58     /* 2nd pass: noise-power multiplier in the oracle Wiener gain */
