@@ -1335,7 +1335,7 @@ NR_KERNEL(k_dctw) NR_BEGIN NR_GUARD NR_OFS
   float gm = 0.0f;
   GP const float* SG = arena + a.i[I_M]; float gs = 0.0f;   /* structure gate (k_struct): 0 noise only .. 1 clear detail */
   for (int j = 0; j < 8; ++j) for (int i = 0; i < 8; ++i) { gm += nr_at(G, w, h, x0 + i, y0 + j); gs += nr_at(SG, w, h, x0 + i, y0 + j); }
-  gm *= (1.0f / 64.0f); float gr = gs * (1.0f / 64.0f) * a.f[F_DCTRG];   
+  gm *= (1.0f / 64.0f); float gr = gs * (1.0f / 64.0f) * a.f[F_DCTRG];
   float tb[64], pb[64], sb[64];
   float kn = a.f[F_DCTK], beta = a.f[F_DCTB], low = a.f[F_DCTLOW], wblk = 1.0f, sc = 1.0f, scC = 1.0f;
   for (int c = 0; c < 3; ++c) {

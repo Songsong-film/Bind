@@ -524,7 +524,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         const int st = P.dctStep; d.i[I_FIRST] = 2; d.i[I_STEP] = st;
         d.f[F_DCTK] = P.dctK; d.f[F_DCTB] = P.dctBeta; d.f[F_DCTLOW] = P.dctLow; d.f[F_DCTR] = P.dctR; d.f[F_DCTRA] = P.dctRA; d.f[F_DCTRG] = P.dctRG;
         for (int c = 0; c < 3; ++c) { d.f[F_AMT + c] = std::min(1.f, P.sAmtC[c]); for (int k = 0; k < 36; ++k) d.f[F_DCTS + c * 36 + k] = K.dctS[c][k]; }
-        for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy; 
+        for (int oy = 0; oy < 8; oy += st) for (int ox = 0; ox < 8; ox += st) { d.i[I_OX] = ox; d.i[I_OY] = oy;
           // 블록 k 의 왼쪽 위 = o - 8 + st + 8k: 결과 영역에 걸치는 블록만
           const int bx = 8 - st - ox, by = 8 - st - oy; launchG(K_DCTW, d, std::max(0, cx - mAcc + bx - 7) / 8, std::max(0, cy - mAcc + by - 7) / 8, (std::min(ew, cx + cw + mAcc) + bx + 7) / 8, (std::min(eh, cy + ch + mAcc) + by + 7) / 8); }
         d.i[I_FIRST] = 3; launchM(K_DCTW, d, mAcc, mAcc);
