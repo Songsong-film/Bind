@@ -87,7 +87,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_TSKIP 37   /* temporal: distance above which the motion search runs */
 #define F_TSD 38     /* temporal: std of the pure-noise patch distance */
 #define F_MEZERO 39  /* motion estimation: extra cost of any non-zero vector (keeps noise from inventing motion in static areas) */
-#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE. 55 free */
+#define F_CURVEC 40  /* 8-point brightness-dependent noise scale of the chroma channels (40..47); luma's is F_CURVE */
+#define F_LOFS 55     /* launch offset (NR_OFS): first grid cell in x + 4096 * first grid cell in y, so a stage computes only the part of the tile the output needs */
 #define F_TWD0 48    /* temporal: tolerated wide guide distance (nr_distWide: pure-noise mean + ofs * sd) */
 #define F_TWINVT 49  /* temporal: 1 / weight falloff of the wide guide distance, 0 = check off */
 #define F_TCD0 50    /* temporal: tolerated 3x3 patch distance of one chroma channel (pure noise = 2) */
@@ -149,9 +150,13 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 /* fine motion (k_dense and its use in k_temporal): every frame denoised by itself first, then a vector per 4x4 cell */
 #define I_PR I_B          /* k_temporal: denoised frames (3 planes per frame, centre first), 0 = off */
 #define I_DV I_S          /* k_temporal: vectors, all neighbours: n * cells * 2 */
+#define I_WM I_CBW         /* k_temporal: cell means of the guide planes for the wide check (k_ds, I_FIRST = 1), one plane per frame, centre first: the first I_WMN planes here, the rest at I_WM2. I_WMN = 0: off */
+#define I_WM2 I_CBH
+#define I_WMN I_MRC
 #define F_DVT F_T0        /* k_temporal: weight = 1 / (1 + mismatch / F_DVT)^2, mismatch in noise variances */
 #define F_DVF (F_T0 + 1)  /* k_temporal: mismatch taken for what is left of the noise */
 #define NR_DVC 4          /* cell size (px) */
+#define NR_NLW 4          /* k_nlm: pixels filtered by one thread */
 #define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */
 #define I_MPRED I_RAD     /* k_mec: arena offset of the predicted coarse vectors (2 floats per block), 0 = none */

@@ -1,10 +1,12 @@
 // bind_cli - Resolve 없이 엔진을 직접 실행하는 도구: 화질 평가, CPU/CUDA/OpenCL 결과 일치 검사, 속도 측정
 // 사용:
+//   (BIND_KERNEL_TIMES=1 을 주면 커널별 시간을 KTIME 줄로 출력한다: kernel_times.h)
 //   bind_cli --frames f0.rimg,f1.rimg,f2.rimg,f3.rimg,f4.rimg --center-index 2 --out out.rimg --backend cuda --iters 5 [--compare cpu]
 //               [--profile auto|auto-t|none|FILE] [--auto-tune] [--save-profile FILE] [--roi x,y,w,h] [key=value ...]
 // 프레임은 rimg(half RGBA, 위->아래). 변환은 tools/convert.py 참고. 출력의 PROFILE/TIME/COMPARE 줄은 evaluate.py 가 파싱한다.
 #include "../src/nr_api.h"
 #include "../src/nr_settings.h"
+#include "kernel_times.h"
 #include <chrono>
 #include <cstdio>
 #include <algorithm>
@@ -52,8 +54,10 @@ static bool write_topdown(const std::string& path, const std::vector<float>& rgb
 static bool run_backend(const std::string& name, const RenderJob& J, std::string& err, int iters, std::vector<double>& ms) {
   ms.clear();
   if (name == "cpu") {
-    auto be = make_cpu_backend();
+    auto be = make_cpu_backend(); TimedBackend* tm = nullptr;
+    if (kernel_times_on()) { tm = new TimedBackend(std::move(be), [] {}); be.reset(tm); }
     for (int i = 0; i < std::max(1, iters); ++i) { auto t0 = std::chrono::steady_clock::now(); if (!run_pipeline(*be, J, err)) return false; ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()); }
+    if (tm) tm->print();
     return true;
   }
 #ifdef NR_HAVE_CUDA
