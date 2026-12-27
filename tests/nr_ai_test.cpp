@@ -2,6 +2,7 @@
 //  - ai=1 aiAmt=0 은 ai=0 과 같은 결과 (보정 0 을 더해도 차이 없음)
 //  - ai=1 결과는 모두 유한하고 ai=0 과 다르며, 정답(노이즈 없는 영상)과의 오차가 크게 나빠지지 않는다
 //  - 일부 영역만 렌더해도(타일 경계, halo) 전체 렌더의 같은 영역과 같은 결과
+//  - 앞이나 뒤 프레임이 없어도(클립 양 끝, 한 장짜리 영상) 유한하고 나빠지지 않는다
 #include "../src/nr_api.h"
 #include "../src/nr_settings.h"
 #include <random>
@@ -12,10 +13,10 @@ static int fails = 0;
 static void check(bool ok, const char* what) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", what); if (!ok) ++fails; }
 static const int W = 256, H = 160, NF = 5, CI = 2;
 
-static std::vector<float> render(const std::vector<std::vector<float>>& fr, const char* ai, const char* amt, int rx1 = 0, int ry1 = 0, int rx2 = W, int ry2 = H) {
+static std::vector<float> render(const std::vector<std::vector<float>>& fr, const char* ai, const char* amt, int rx1 = 0, int ry1 = 0, int rx2 = W, int ry2 = H, int nf = NF, int ci = CI) {
   KV kv; kv["lumaNR"] = "60"; kv["chromaNR"] = "80"; kv["temporal"] = "2"; kv["ai"] = ai; kv["aiAmt"] = amt;
-  RenderJob J; params_from_settings(kv, J.P); J.nFrames = NF; J.centerIdx = CI;
-  for (int i = 0; i < NF; ++i) J.frames[i] = ImgRef{ (void*)fr[i].data(), W * 16, 0, 0, W, H };
+  RenderJob J; params_from_settings(kv, J.P); J.nFrames = nf; J.centerIdx = ci;
+  for (int i = 0; i < nf; ++i) J.frames[i] = ImgRef{ (void*)fr[i].data(), W * 16, 0, 0, W, H };
   std::vector<float> out((size_t)W * H * 4, 0.f); J.dst = ImgRef{ out.data(), W * 16, 0, 0, W, H }; J.rx1 = rx1; J.ry1 = ry1; J.rx2 = rx2; J.ry2 = ry2;
   auto be = make_cpu_backend(); std::string e; if (!run_pipeline(*be, J, e)) { std::printf("render error: %s\n", e.c_str()); ++fails; }
   return out;
@@ -50,6 +51,14 @@ int main() {
   for (int y = ry1; y < ry2; ++y) for (int x = rx1; x < rx2; ++x) for (int c = 0; c < 3; ++c) { size_t i = ((size_t)y * W + x) * 4 + c; dPart = std::max(dPart, (double)std::abs(part[i] - on[i])); }
   std::printf("region render vs full render, max diff %.3e\n", dPart);
   check(dPart < 2e-3, "a region render matches the full render in that region");
+  // 클립의 첫/마지막 프레임과 한 장짜리 영상: AI 가 함께 보는 앞 또는 뒤 프레임이 없다
+  const struct { int nf, ci; const char* what; } edge[3] = { { 3, 0, "first frame" }, { 3, 2, "last frame" }, { 1, 0, "single frame" } };
+  for (const auto& e : edge) {
+    const std::vector<float> eOff = render(fr, "0", "70", 0, 0, W, H, e.nf, e.ci), eOn = render(fr, "1", "100", 0, 0, W, H, e.nf, e.ci);
+    long nb = 0; for (float v : eOn) if (!std::isfinite(v)) ++nb;
+    const double a = mse(eOff, truth), b = mse(eOn, truth); std::printf("%s: engine %.3e, engine+AI %.3e\n", e.what, a, b);
+    check(nb == 0 && b < a * 1.1, e.what);
+  }
   std::printf(fails ? "AI TEST FAILED\n" : "AI TEST OK\n");
   return fails ? 1 : 0;
 }

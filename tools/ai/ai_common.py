@@ -26,14 +26,17 @@ def run_cli(cli, prof, frames, center, out, sets):
     r = subprocess.run([cli, '--frames', ','.join(frames), '--center-index', str(center), '--out', out, '--profile', prof, 'gamma=0', 'temporal=%d' % center] + sets, capture_output=True, text=True)
     if r.returncode: sys.exit(r.stderr[-500:])
     v = read_rimg(out, True); os.remove(out); return v
-NF = 14
-def features(x, o, prof, t):
-    """x noisy centre RGB, o engine output RGB, t temporal filter result RGB + noise gain (bind_cli view=8) -> (H,W,NF) features, sigma map (H,W,3) in YCC"""
+def run_nb(cli, prof, frames, center, out, sets):
+    """AI 가 보는, 위치를 맞춘 앞 프레임과 뒤 프레임 (H, W, 8): RGB + 알파(0 = 없음) 두 벌"""
+    return np.concatenate([run_cli(cli, prof, frames, center, out, sets + ['view=%d' % v]) for v in (9, 10)], -1)
+NF = 20
+def features(x, o, prof, t, nb):
+    """x noisy centre RGB, o engine output RGB, t temporal filter result RGB + noise gain (bind_cli view=8), nb aligned previous and next frame (view=9, 10: RGBA each, alpha 0 = none) -> (H,W,NF) features, sigma map (H,W,3) in YCC"""
     s0, cv, cc = prof; xo, oo = rgb2ycc(x), rgb2ycc(o); L = oo[..., 0] / S3
     sm = np.stack([s0[0] * curve(cv, L), s0[1] * curve(cc, L), s0[2] * curve(cc, L)], -1).astype(np.float32); sm = np.maximum(sm, 1e-5)
     blur = np.stack([cv2.blur(oo[..., k], (5, 5), borderType=cv2.BORDER_REFLECT) for k in range(3)], -1)
     sref = np.array([s0[0], s0[1], s0[2]], np.float32)
-    g = np.maximum(t[..., 3:4], 0.1); f = np.concatenate([(oo - blur) / sref, (xo - oo) / sm, sm / sref, L[..., None] * 4 - 2, (rgb2ycc(t[..., :3]) - oo) / (sm * g), g * 4 - 2], -1).astype(np.float32)
+    g = np.maximum(t[..., 3:4], 0.1); f = np.concatenate([(oo - blur) / sref, (xo - oo) / sm, sm / sref, L[..., None] * 4 - 2, (rgb2ycc(t[..., :3]) - oo) / (sm * g), g * 4 - 2] + [np.where(nb[..., i + 3:i + 4] > 0.5, np.clip((rgb2ycc(nb[..., i:i + 3]) - oo) / sm, -8, 8), 0) for i in (0, 4)], -1).astype(np.float32)
     return f, sm, oo, xo
 class Net(nn.Module):
     """3단계 U-Net (전체, 1/2, 1/4 해상도): 3x3 합성곱 + ReLU, 2x2 스트라이드 합성곱으로 내려가고 2x2 전치 합성곱으로 올라오며 같은 단계의 특징을 더한다.

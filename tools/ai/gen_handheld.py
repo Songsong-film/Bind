@@ -5,13 +5,13 @@
   python tools/ai/gen_handheld.py BIND_CLI PROFILE FRAMES_DIR NAME c K [--hold x,y,w,h ...] [--track 3,9,128,0.5] [설정...]
 --track 가까운 프레임, 먼 프레임, 타일, 결 상관 하한: 피사체가 많이 움직이는 촬영용. 짧은 구간만 쓰고, 결만 남긴 영상으로 한 번 더 정렬하고, 그래도 흐려진 곳은 valid 에서 뺀다
 (RED DRAGON: 기본값으로는 움직이는 얼굴의 피부결이 정답에서 사라졌다).
-FRAMES_DIR: extract_video_crops.py 의 full 크롭(fNNNN.rimg). 출력 /tmp/ai/ds/NAME.npz (x, o, t = 시간 필터 결과 + 노이즈 배율, gt, ga/gb = 짝/홀 묶음 정답, n, valid, prof, hold).
+FRAMES_DIR: extract_video_crops.py 의 full 크롭(fNNNN.rimg). 출력 /tmp/ai/ds/NAME.npz (x, o, t = 시간 필터 결과 + 노이즈 배율, nb = 위치를 맞춘 앞/뒤 프레임, gt, ga/gb = 짝/홀 묶음 정답, n, valid, prof, hold).
 이름은 y12, x70, m56 처럼 (카메라 글자 y, x, m) + 센터 번호로 짓는다: train.py 가 첫 글자로 카메라를 묶는다.
 PROFILE 은 전체 프레임으로 잴 것: bind_cli 에 --roi 를 같이 주면 분석도 그 구역으로 제한된다."""
 import sys, os, subprocess, numpy as np, cv2
 from multiprocessing.pool import ThreadPool   # fork 는 OpenCV 스레드와 함께 쓰면 멈춘다
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')]; from convert import read_rimg; from static_eval import bands
-from ai_common import read_prof, curve, run_cli
+from ai_common import read_prof, curve, run_cli, run_nb
 P = 40
 lum = lambda q: q.astype(np.float32).mean(-1)
 
@@ -62,7 +62,7 @@ def main():
         else: sets.append(v)
     path = lambda t: os.path.join(d, 'f%04d.rimg' % t); fr = {t: read_rimg(path(t))[..., :3].astype(np.float16) for t in range(c - 22, c + 23) if os.path.exists(path(t))}
     out = '/tmp/ai/tmp/%s_o.rimg' % name; os.makedirs('/tmp/ai/tmp', exist_ok=True); os.makedirs('/tmp/ai/ds', exist_ok=True)
-    frames = [path(t) for t in range(c - K, c + K + 1)]; o = run_cli(cli, prof, frames, K, out, sets)[..., :3]; tm = run_cli(cli, prof, frames, K, out, sets + ['view=8']); a, b, cnt = ground_truth(fr, c, int(track[0]), int(track[1]), int(track[2]), float(track[3])) if track else ground_truth(fr, c); gt = (a + b) / 2
+    frames = [path(t) for t in range(c - K, c + K + 1)]; o = run_cli(cli, prof, frames, K, out, sets)[..., :3]; tm = run_cli(cli, prof, frames, K, out, sets + ['view=8']); nb = run_nb(cli, prof, frames, K, out, sets); a, b, cnt = ground_truth(fr, c, int(track[0]), int(track[1]), int(track[2]), float(track[3])) if track else ground_truth(fr, c); gt = (a + b) / 2
     # 유효 영역: 묶음마다 8 프레임 이상, 저주파(시그마 4) 오차가 중앙값의 4배 이하
     cv2.setNumThreads(4); lp = lambda q: cv2.GaussianBlur(q, (0, 0), 4); e = np.sqrt(lp(lp(lum(fr[c]) - lum(gt)) ** 2))
     s = curve(read_prof(prof)[1], lp(lum(gt))); e = e / np.maximum(s / np.median(s), 1)   # 노이즈가 큰 어두운 곳을 움직임으로 오인하지 않게 한다
@@ -72,7 +72,7 @@ def main():
         blur = np.any([(m(p_ * q_) < 0.88 * m(x_ * (p_ + q_) / 2)) & (m(x_ * (p_ + q_) / 2) > 0.15 * n_) for x_, p_, q_, n_ in zip(bx, ba, bb, nz)], 0)
     bad = cv2.dilate(((cnt < (4 if track else 8)) | (blur > 0) | (e > 4 * np.median(e))).astype(np.uint8), np.ones((17, 17))) > 0
     f16 = lambda q: q.astype(np.float16)
-    np.savez('/tmp/ai/ds/%s.npz' % name, x=fr[c], o=f16(o), t=f16(tm), gt=f16(gt), ga=f16(a), gb=f16(b), n=2 * float(np.median(cnt[~bad])), valid=~bad, prof=np.array(os.path.abspath(prof)), hold=np.array(hold, int).reshape(-1, 4))
+    np.savez('/tmp/ai/ds/%s.npz' % name, x=fr[c], o=f16(o), t=f16(tm), nb=f16(nb), gt=f16(gt), ga=f16(a), gb=f16(b), n=2 * float(np.median(cnt[~bad])), valid=~bad, prof=np.array(os.path.abspath(prof)), hold=np.array(hold, int).reshape(-1, 4))
     print(name, 'n %d valid %.3f' % (2 * np.median(cnt[~bad]), (~bad).mean()))
 
 if __name__ == '__main__': main()
