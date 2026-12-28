@@ -59,7 +59,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.searchR = (int)kv_d(kv, "tSearch", 0);
   P.tLevel = (float)(kv_d(kv, "tLevel", 500) / 100.0); P.tAmount = 1.f;   // tLevel: 시간 필터 노이즈 허용 폭(%)
   P.localFlicker = P.frameFlicker = (float)(kv_d(kv, "flicker", 0) / 100.0); P.repeatRate = (float)(kv_d(kv, "repeat", 0) / 100.0);
-  P.ai = kv_d(kv, "ai", 0) > 0.5 ? 1 : 0; P.aiAmt = std::min(1.f, std::max(0.f, (float)(kv_d(kv, "aiAmt", 100) / 100.0)));   // AI 보정 (기본 끔, 세기 100%)
+  P.ai = kv_d(kv, "ai", 0) > 0.5 ? 1 : 0; P.aiAmt = std::min(1.f, std::max(0.f, (float)(kv_d(kv, "aiAmt", 100) / 100.0)));   // AI 보정 (파라미터 기본값은 끔, 자동 분석이 켠다. 세기 100%)
   if (P.aiAmt <= 0.f) P.ai = 0;   // 세기 0 은 끈 것과 같다: 계산을 생략하고, 타일 여유도 같게 해 결과가 비트까지 같다
   P.dust = (int)kv_d(kv, "dust", 0); P.dustAggr = 0; P.dustThr = 0.5f; P.dustAmt = 1.f;
   P.spatial = 1; P.spatialHigh = quality >= 2 ? 1 : 0;
@@ -129,7 +129,7 @@ inline int effective_radius(const KV& kv) {
 // 분석 결과(프로파일)에 맞춘 자동 설정. 플러그인의 Quick Auto Profile 과 프로파일러의 Auto Profile 이 같은 함수를 쓴다.
 // 루마 노이즈 총량(sigma)에서 0..1 의 "노이즈 정도" t 를 구하고(0.3% -> 0, 2.4% -> 1) 제거량·시간 프레임 수·디테일 보호를 정한다.
 // hasNeighbours = false(단일 프레임/정지 이미지)면 시간 필터는 0.
-struct AutoTune { double lumaNR, chromaNR, detail; int temporal; };
+struct AutoTune { double lumaNR, chromaNR, detail; int temporal, ai; };   // ai: 이웃 프레임이 있으면 AI 보정을 켠다 (앞뒤 2장으로 줄어든 시간 평균을 메운다). 파라미터 기본값은 끔 그대로라 저장된 프로젝트의 결과는 바뀌지 않는다
 constexpr int kAutoMaxR = 2;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 2장 = 5프레임, 움직임 많은 영상 기준. 사용자 결정 2026-12-28, 이전 4). 고정 촬영에서 더 줄이려면 사용자가 직접 올린다(렌더 시간·메모리 증가).
 // auto_tune 계수. 기본값이 출시 값이고, tests/nr_real_eval, nr_bench 가 값을 바꿔 가며 비교할 때만 다른 값을 넘긴다.
 //  still = 단일 프레임(정지 이미지): 실촬영 노이즈/기준 쌍(tools/fetch_real_noise.py, NIND)으로 조정. video = 이웃 프레임 있음: 합성 벤치 + 삼각대 실촬영(F-log2 ISO 6400, tools/static_eval.py)으로 조정. 시간 프레임 수와 루마 제거량을 늘려도 디테일 지표(keep)가 거의 그대로라 강하게 잡았다(docs/DEV_GUIDE_KO.md 8장).
@@ -169,6 +169,7 @@ inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours, const A
   AutoTune r; r.lumaNR = lin(m.luma); r.chromaNR = lin(m.chroma);
   r.detail = m.detail[0] + m.detail[1] * std::min(1.0, std::max(0.0, t));
   r.temporal = hasNeighbours ? std::max(1, std::min(kAutoMaxR, (int)std::lround(m.temporal[0] + m.temporal[1] * std::max(0.0, t)))) : 0;
+  r.ai = hasNeighbours ? 1 : 0;
   return r;
 }
 // 호스트가 축소 해상도로 렌더할 때(프록시/재생 해상도 낮춤) 전체 해상도에서 측정한 프로파일을 맞춘다.

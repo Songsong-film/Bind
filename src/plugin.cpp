@@ -315,8 +315,8 @@ static OfxStatus quickProfile(Inst* i, double t) {
   gEff->clipReleaseImage(m.h);
   if (!ok) { notify(i, "Auto Profile failed: " + err, true); return kOfxStatFailed; }
   store_profile(i, sg, cv, info.curveC, info.temporal);
-  { nr::AutoTune at = nr::auto_tune(sg, !nbs.empty()); setD(i, "lumaNR", at.lumaNR); setD(i, "chromaNR", at.chromaNR); setD(i, "detail", at.detail); setI(i, "temporal", at.temporal);
-    nr_log("auto settings: luma " + std::to_string((int)at.lumaNR) + "% chroma " + std::to_string((int)at.chromaNR) + "% temporal " + std::to_string(at.temporal) + " detail " + std::to_string((int)at.detail) + "%"); }
+  { nr::AutoTune at = nr::auto_tune(sg, !nbs.empty()); setD(i, "lumaNR", at.lumaNR); setD(i, "chromaNR", at.chromaNR); setD(i, "detail", at.detail); setI(i, "temporal", at.temporal); setI(i, "ai", at.ai);
+    nr_log("auto settings: luma " + std::to_string((int)at.lumaNR) + "% chroma " + std::to_string((int)at.chromaNR) + "% temporal " + std::to_string(at.temporal) + " ai " + std::to_string(at.ai) + " detail " + std::to_string((int)at.detail) + "%"); }
   nr_log(std::string("quick profile: ") + (info.temporal ? "temporal" : "spatial (single frame)") + ", blocks=" + std::to_string(info.blocks));
   return kOfxStatOK;
 }
@@ -417,7 +417,7 @@ static OfxStatus importProfile(Inst* i, bool quiet) {
   if (kv.empty() || kv["applied"] != "1") { if (!quiet) notify(i, "No profiler result found.\nOpen the profiler, adjust, and press 'Apply' first.", false); return kOfxStatOK; }
   struct M { const char* key; const char* param; bool isInt; };
   static const M map[] = { { "lumaNR", "lumaNR", false }, { "chromaNR", "chromaNR", false }, { "temporal", "temporal", true }, { "detail", "detail", false }, { "sharpen", "sharpen", false },
-    { "blend", "blend", false }, { "quality", "quality", true }, { "motion", "motion", true }, { "coarse", "coarse", false }, { "flicker", "flicker", false }, { "repeat", "repeat", false },
+    { "blend", "blend", false }, { "quality", "quality", true }, { "motion", "motion", true }, { "ai", "ai", true }, { "coarse", "coarse", false }, { "flicker", "flicker", false }, { "repeat", "repeat", false },
     { "dust", "dust", true }, { "noiseLevel", "noiseLevel", false }, { "genericNoise", "genericNoise", false }, { "gamma", "gammaMode", true } };
   for (const M& m : map) { if (!kv.count(m.key)) continue; double v = nr::kv_d(kv, m.key, 0); if (m.isInt) setI(i, m.param, (int)std::lround(v)); else setD(i, m.param, v); }
   std::vector<float> sg = nr::kv_floats(kv, "sigma"), cv = nr::kv_floats(kv, "curve"), cvC = nr::kv_floats(kv, "curveC");
@@ -433,7 +433,7 @@ static OfxStatus instanceChanged(Inst* i, OfxPropertySetHandle in) {
   if (!std::strcmp(name, "openProfiler")) return openProfiler(i, t);
   if (!std::strcmp(name, "importProfile")) return importProfile(i, false);
   if (!std::strcmp(name, "quickProfile")) return quickProfile(i, t);
-  if (!std::strcmp(name, "resetProfile")) { setI(i, "hasProfile", 0); setD(i, "lumaNR", 0); setD(i, "chromaNR", 0); setI(i, "temporal", 0); setD(i, "detail", 50); return kOfxStatOK; }
+  if (!std::strcmp(name, "resetProfile")) { setI(i, "hasProfile", 0); setD(i, "lumaNR", 0); setD(i, "chromaNR", 0); setI(i, "temporal", 0); setI(i, "ai", 0); setD(i, "detail", 50); return kOfxStatOK; }
   return kOfxStatReplyDefault;
 }
 

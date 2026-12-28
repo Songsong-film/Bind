@@ -35,8 +35,8 @@ static void upload(Tex& t, const uint8_t* d, int w, int h, bool nearestMag) {
 static ImTextureID tid(const Tex& t) { return (ImTextureID)(intptr_t)t.id; }
 
 struct UI {                      // 사용자 설정 (플러그인의 단순화된 메뉴와 동일)
-  int gamma = 0, quality = 1, motion = 2, temporal = 2, dust = 0;
-  float lumaNR = 0, chromaNR = 0, detail = 50, noiseLevel = 0, sharpen = 0, blend = 0, coarse = 60, genericNoise = 2, flicker = 0, repeat = 0;
+  int gamma = 0, quality = 1, motion = 2, temporal = 2, dust = 0, ai = 0;
+  float lumaNR = 0, chromaNR = 0, detail = 50, noiseLevel = 0, sharpen = 0, blend = 0, coarse = 60, genericNoise = 2, flicker = 0, repeat = 0, aiAmt = 100;   // aiAmt 는 플러그인 값을 미리보기에만 쓴다
 };
 struct App {
   std::string dir; UI ui; KV base; FrameF center; std::vector<FrameF> crops; int ci = 0, cropX = 0, cropY = 0, maxT = 0;
@@ -55,7 +55,7 @@ struct App {
 
 static KV to_kv(const App& a, bool withResult) {
   KV kv; auto set = [&](const char* k, double v) { char b[64]; std::snprintf(b, sizeof b, "%.6g", v); kv[k] = b; };
-  set("gamma", a.ui.gamma); set("quality", a.ui.quality); set("motion", a.ui.motion); set("temporal", a.ui.temporal); set("dust", a.ui.dust);
+  set("gamma", a.ui.gamma); set("quality", a.ui.quality); set("motion", a.ui.motion); set("temporal", a.ui.temporal); set("dust", a.ui.dust); set("ai", a.ui.ai); set("aiAmt", a.ui.aiAmt);
   set("noiseLevel", a.ui.noiseLevel); set("lumaNR", a.ui.lumaNR); set("chromaNR", a.ui.chromaNR); set("detail", a.ui.detail); set("sharpen", a.ui.sharpen); set("blend", a.ui.blend);
   set("coarse", a.ui.coarse); set("genericNoise", a.ui.genericNoise); set("flicker", a.ui.flicker); set("repeat", a.ui.repeat);
   kv["hasProfile"] = a.hasProfile ? "1" : "0"; kv["profTemporal"] = (a.hasProfile && a.profTemporal) ? "1" : "0";
@@ -64,7 +64,7 @@ static KV to_kv(const App& a, bool withResult) {
   return kv;
 }
 static void from_kv(App& a, const KV& kv) {
-  a.ui.gamma = (int)kv_d(kv, "gamma", 0); a.ui.quality = (int)kv_d(kv, "quality", 1); a.ui.motion = (int)kv_d(kv, "motion", 2); a.ui.temporal = (int)kv_d(kv, "temporal", 2); a.ui.dust = (int)kv_d(kv, "dust", 0);
+  a.ui.gamma = (int)kv_d(kv, "gamma", 0); a.ui.quality = (int)kv_d(kv, "quality", 1); a.ui.motion = (int)kv_d(kv, "motion", 2); a.ui.temporal = (int)kv_d(kv, "temporal", 2); a.ui.dust = (int)kv_d(kv, "dust", 0); a.ui.ai = (int)kv_d(kv, "ai", 0); a.ui.aiAmt = (float)kv_d(kv, "aiAmt", 100);
   a.ui.lumaNR = (float)kv_d(kv, "lumaNR", 0); a.ui.chromaNR = (float)kv_d(kv, "chromaNR", 0); a.ui.detail = (float)kv_d(kv, "detail", 50); a.ui.noiseLevel = (float)kv_d(kv, "noiseLevel", 0); a.ui.sharpen = (float)kv_d(kv, "sharpen", 0);
   a.ui.blend = (float)kv_d(kv, "blend", 0); a.ui.coarse = (float)kv_d(kv, "coarse", 60); a.ui.genericNoise = (float)kv_d(kv, "genericNoise", 2); a.ui.flicker = (float)kv_d(kv, "flicker", 0); a.ui.repeat = (float)kv_d(kv, "repeat", 0);
   std::vector<float> sg = kv_floats(kv, "sigma"), cv = kv_floats(kv, "curve"), cvC = kv_floats(kv, "curveC");
@@ -137,7 +137,7 @@ static void upload_frame(App& a) {
     std::vector<float> t; for (float v : a.nmap) if (v > 0) t.push_back(v); if (!t.empty()) { std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end()); a.frameSigma = t[t.size() / 2]; } }
 }
 static void set_auto_tune(App& a, bool hasNeighbours) {   // 분석값에 맞춰 설정 자동 조정
-  AutoTune at = auto_tune(a.sigma, hasNeighbours); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT);
+  AutoTune at = auto_tune(a.sigma, hasNeighbours); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT); a.ui.ai = at.ai && a.ui.temporal > 0;
 }
 static void run_profile(App& a, bool useRoi) {
   ImgRef img{ a.center.rgba.data(), a.center.w * 16, 0, 0, a.center.w, a.center.h }; std::string err; std::vector<int> used; float sg[3][kBands], cv[8];
@@ -328,6 +328,7 @@ int main(int argc, char** argv) {
       changed |= ImGui::SliderFloat("Luma NR (%)", &a.ui.lumaNR, 0, 100, "%.0f"); changed |= ImGui::SliderFloat("Chroma NR (%)", &a.ui.chromaNR, 0, 100, "%.0f");
       changed |= ImGui::SliderInt("Temporal frames (+/-)", &a.ui.temporal, 0, a.maxT); changed |= ImGui::SliderFloat("Preserve detail (%)", &a.ui.detail, 0, 100, "%.0f"); changed |= ImGui::SliderFloat("Noise level adjust (%)", &a.ui.noiseLevel, -50, 50, "%+.0f");
       changed |= ImGui::SliderFloat("Sharpen (%)", &a.ui.sharpen, 0, 200, "%.0f"); const char* q[] = { "Fast", "Balanced", "High" }; changed |= ImGui::Combo("Quality", &a.ui.quality, q, 3);
+      { bool on = a.ui.ai != 0; if (ImGui::Checkbox("AI refinement", &on)) { a.ui.ai = on; changed = true; } }
       if (ImGui::TreeNode("Advanced")) { const char* mo[] = { "Off", "8 px", "16 px", "32 px" }; changed |= ImGui::Combo("Motion range", &a.ui.motion, mo, 4);
         changed |= ImGui::SliderFloat("Coarse noise (%)", &a.ui.coarse, 0, 100, "%.0f"); changed |= ImGui::SliderFloat("Flicker comp. (%)", &a.ui.flicker, 0, 100, "%.0f");
         bool d = a.ui.dust != 0; if (ImGui::Checkbox("Dust and scratches", &d)) { a.ui.dust = d; changed = true; }
