@@ -130,7 +130,7 @@ inline int effective_radius(const KV& kv) {
 // 루마 노이즈 총량(sigma)에서 0..1 의 "노이즈 정도" t 를 구하고(0.3% -> 0, 2.4% -> 1) 제거량·시간 프레임 수·디테일 보호를 정한다.
 // hasNeighbours = false(단일 프레임/정지 이미지)면 시간 필터는 0.
 struct AutoTune { double lumaNR, chromaNR, detail; int temporal; };
-constexpr int kAutoMaxR = 4;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 4장 = 9프레임). 그 이상은 사용자가 직접 올린다(렌더 시간·메모리 증가).
+constexpr int kAutoMaxR = 2;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 2장 = 5프레임, 움직임 많은 영상 기준. 사용자 결정 2026-12-28, 이전 4). 고정 촬영에서 더 줄이려면 사용자가 직접 올린다(렌더 시간·메모리 증가).
 // auto_tune 계수. 기본값이 출시 값이고, tests/nr_real_eval, nr_bench 가 값을 바꿔 가며 비교할 때만 다른 값을 넘긴다.
 //  still = 단일 프레임(정지 이미지): 실촬영 노이즈/기준 쌍(tools/fetch_real_noise.py, NIND)으로 조정. video = 이웃 프레임 있음: 합성 벤치 + 삼각대 실촬영(F-log2 ISO 6400, tools/static_eval.py)으로 조정. 시간 프레임 수와 루마 제거량을 늘려도 디테일 지표(keep)가 거의 그대로라 강하게 잡았다(docs/DEV_GUIDE_KO.md 8장).
 //  t = clamp(log2(s / sRef) / tDiv, tMin, 1)  (s = 루마 노이즈 총량 σ).  제거량 = clamp(base + slope * t, [min, max]) (%)
