@@ -153,6 +153,9 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_WM I_CBW         /* k_temporal: cell means of the guide planes for the wide check (k_ds, I_FIRST = 1), one plane per frame, centre first: the first I_WMN planes here, the rest at I_WM2. I_WMN = 0: off */
 #define I_WM2 I_CBH
 #define I_WMN I_MRC
+#define I_AINB I_MFR      /* k_temporal: 2 plane groups that receive the samples taken from the nearest frames before / after the centre (aligned, before weighting), 0 = off. k_ai: the same planes */
+#define I_AINBS I_NBIDX   /* k_temporal: their slots, (before + 1) | (after + 1) << 8, 0 = no such frame */
+#define NR_AINB_NONE 1.0e8f /* in the first plane: no sample at this pixel */
 #define F_DVT F_T0        /* k_temporal: weight = 1 / (1 + mismatch / F_DVT)^2, mismatch in noise variances */
 #define F_DVF (F_T0 + 1)  /* k_temporal: mismatch taken for what is left of the noise */
 #define NR_DVC 4          /* cell size (px) */
@@ -183,7 +186,7 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
    Slots the other stages use for other things. Strip buffers of level l are (I_AISW x I_AISH) = (strip width x strip rows) >> l; the strip starts at tile row I_OY.
    Tile origins lie on a 32 px grid of the image, so the 4 px grid of the network is the same for every tile and render region. */
 #define NR_AI_G 24        /* output channels computed by one work item; every layer has a multiple of NR_AI_G channels (one launch row block per group) */
-#define NR_AI_NF 14       /* input features */
+#define NR_AI_NF 20       /* input features */
 #define NR_AI_PAD 32      /* strip rows (multiple of 4) next to a strip edge that are not used: the receptive radius of the network is 31 px */
 #define NR_AI_R 34        /* halo: network 31 + the 5x5 box of the features 2 + 1 */
 #define NR_AI_STRIP 256   /* strip rows at full resolution */

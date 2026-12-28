@@ -930,6 +930,9 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD NR_OFS
     int xx = x + q % 3 - 1, yy = y + q / 3 - 1; for (int k = 0; k < 3; ++k) cp[k * 9 + q] = nr_at(cen + k * px, w, h, xx, yy);
     cg[q] = useG ? nr_at(gcen, w, h, xx, yy) : cp[q]; cm[q] = wmN > 0 ? nr_at(arena + a.i[I_WM], w, h, x + 4 * (q % 3) - 5, y + 4 * (q / 3) - 5) : 0.0f;
   }
+  /* samples for the AI refinement: which slots, and what is written when a frame gives none */
+  GP float* ainb = arena + a.i[I_AINB]; int ainb0 = a.i[I_AINB] > 0 ? (a.i[I_AINBS] & 255) - 1 : -1, ainb1 = a.i[I_AINB] > 0 ? (a.i[I_AINBS] >> 8) - 1 : -1;
+  if (a.i[I_AINB] > 0) for (int k = 0; k < 6; ++k) ainb[k * px + i] = k % 3 == 0 ? NR_AINB_NONE : 0.0f;
   for (int it = 0; it < (farMask ? 2 * nN : nN); ++it) {  /* near frames first, then the far frames along the extrapolated near-frame offset */
     int n = it < nN ? it : it - nN, isFar = (farMask >> n) & 1;
     if (isFar != (it >= nN)) continue;
@@ -1023,6 +1026,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD NR_OFS
         for (int k = 0; k < 3; ++k) { float t = 1.0f + fmaxf(0.0f, E[k] / sw * (k == 0 ? inv0 : (k == 1 ? inv1 : inv2)) - a.f[F_DVF]) / a.f[F_DVT]; wk[k] = fwn / (t * t); }
         if (useG && a.f[F_TWINVT] > 0.0f && wk[0] > 0.02f) wk[0] *= expf(-fmaxf(0.0f, (wmN > 0 ? nr_distWideM(cm, wnb, w, h, x, y, gx, gy, fo0, ginv0, lf) : nr_distWide(gcen, gnb, w, h, x, y, gx, gy, fo0, ginv0, lf)) - a.f[F_TWD0]) * a.f[F_TWINVT]);   /* patterns fainter than the noise that do not line up */
         acc0 += wk[0] * (s3[0] + fo0); acc1 += wk[1] * (s3[1] + fo1); acc2 += wk[2] * (s3[2] + fo2); ws += wk[0]; ws1 += wk[1]; ws2 += wk[2]; w2 += wk[0] * wk[0] * rl * vr;
+        if (n == ainb0 || n == ainb1) { GP float* q = ainb + (n == ainb0 ? 0 : 3) * px + i; q[0] = s3[0] + fo0; q[px] = s3[1] + fo1; q[2 * px] = s3[2] + fo2; }
         if (n == refA || n == refB) { int r = n == refA ? 0 : 1; selx[r] = (int)floorf(gx + 0.5f); sely[r] = (int)floorf(gy + 0.5f); if (selx[r] == 0 && sely[r] == 0) selx[r] = 1; }   /* moving: no far frames here */
         continue;
       }
@@ -1082,6 +1086,7 @@ NR_KERNEL(k_temporal) NR_BEGIN NR_GUARD NR_OFS
         D = D3; for (int k = 0; k < 6; ++k) e[k] = e3[k]; vr = v3; sx = gx; sy = gy;
       }
     }
+    if (n == ainb0 || n == ainb1) { GP float* q = ainb + (n == ainb0 ? 0 : 3) * px + i; q[0] = c0 + e[0]; q[px] = c1 + e[1]; q[2 * px] = c2 + e[2]; }
     float wt = expf(-fmaxf(0.0f, D - a.f[F_TD0]) * invTau * (useG ? a.f[F_TGNW] : 1.0f));
     if (useG) wt *= expf(-fmaxf(0.0f, DG - a.f[F_TGD0]) * a.f[F_TGINVT]);
     if (useG && a.f[F_TWINVT] > 0.0f && wt > 0.02f) wt *= expf(-fmaxf(0.0f, (wmN > 0 ? nr_distWideM(cm, wnb, w, h, x, y, sx, sy, fo0, ginv0, lf) : nr_distWide(gcen, gnb, w, h, x, y, sx, sy, fo0, ginv0, lf)) - a.f[F_TWD0]) * a.f[F_TWINVT]);
@@ -1533,6 +1538,13 @@ NR_KERNEL(k_finish) NR_BEGIN NR_GUARD
     qp[0] = t[0]; qp[1] = t[1]; qp[2] = t[2]; qp[3] = arena[a.i[I_G] + i];
     return;
   }
+  if (view >= 9) {   /* training data: aligned sample of the frame before (9) / after (10), alpha 0 = none */
+    GP const float* q = arena + a.i[I_B] + i; int no = q[0] >= 0.5f * NR_AINB_NONE; float t[3]; t[0] = 0.0f; t[1] = 0.0f; t[2] = 0.0f;
+    if (!no) nr_ycc2rgb(q[0], q[px], q[2 * px], &t[0], &t[1], &t[2]);
+    GP float* qp = (GP float*)(dst + (nr_i64)(gy - a.i[I_DST + 1]) * (nr_i64)a.i[I_DST + 4]) + 4 * (gx - a.i[I_DST]);
+    qp[0] = t[0]; qp[1] = t[1]; qp[2] = t[2]; qp[3] = no ? 0.0f : 1.0f;
+    return;
+  }
   if (view >= 4) {   /* channel noise view: Y / Cr / Cb, or the three side by side (each panel shows the same source strip) */
     int eh = a.i[I_EH], ex = x + a.i[I_OX], ey = y + a.i[I_OY], src = a.i[I_NVSRC], hasB = a.i[I_HASB];
     float v[3], m[3] = { 0.0f, 0.0f, 0.0f }, mv[3], mm[3];
@@ -1663,5 +1675,9 @@ NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
   float g = fmaxf(arena[a.i[I_AIGN] + i], 0.1f);
   for (int c = 0; c < 3; ++c) F[(10 + c) * spx] = (arena[a.i[I_AIT] + c * px + i] - o[c]) / (sg[c] * g);
   F[13 * spx] = g * 4.0f - 2.0f;
+  for (int s = 0; s < 2; ++s) {                           /* the aligned samples of the frames before / after, 0 where there is none */
+    GP const float* q = arena + a.i[I_AINB] + s * 3 * px + i; int no = q[0] >= 0.5f * NR_AINB_NONE;
+    for (int c = 0; c < 3; ++c) F[(14 + 3 * s + c) * spx] = no ? 0.0f : fminf(fmaxf((q[c * px] - o[c]) / sg[c], -8.0f), 8.0f);
+  }
 NR_END
 #endif

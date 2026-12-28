@@ -5,7 +5,7 @@
 경로는 gen_samples.py 와 같다."""
 import sys, os, json, numpy as np, cv2
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); import static_eval as se
-from convert import read_rimg, write_rimg; from ai_common import run_cli
+from convert import read_rimg, write_rimg; from ai_common import run_cli, run_nb
 cli, prof, name, c, K, vx, vy, seed = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7]), int(sys.argv[8]); sets = sys.argv[9:]
 rng = np.random.default_rng(seed); sh = np.array(json.load(open('/tmp/st/sh.json'))); M = 2
 excl = set(range(c - K - M, c + K + M + 1)); outs = [i for i in range(56, 112) if i not in excl]
@@ -34,7 +34,7 @@ for i in win:
     nz = se.shift_img(read_rimg('/tmp/ai/v/full/f%04d.rimg' % i), dc[0] - sh[i - 56][0], dc[1] - sh[i - 56][1]) - gt0
     p = '/tmp/ai/tmp/%s_%d.rimg' % (name, i); write_rimg(p, np.clip(scene(i - c) + nz, 0, 1).astype(np.float32)); paths.append(p)
 out = '/tmp/ai/tmp/%s_o.rimg' % name
-o = run_cli(cli, prof, paths, K, out, sets)[..., :3]; tm = run_cli(cli, prof, paths, K, out, sets + ['view=8']); x = read_rimg(paths[K]); gt = scene(0)
-np.savez('/tmp/ai/ds/%s.npz' % name, x=x.astype(np.float16), o=o.astype(np.float16), t=tm.astype(np.float16), gt=gt.astype(np.float16), n=len(outs))
+o = run_cli(cli, prof, paths, K, out, sets)[..., :3]; tm = run_cli(cli, prof, paths, K, out, sets + ['view=8']); nb = run_nb(cli, prof, paths, K, out, sets); x = read_rimg(paths[K]); gt = scene(0)
+np.savez('/tmp/ai/ds/%s.npz' % name, x=x.astype(np.float16), o=o.astype(np.float16), t=tm.astype(np.float16), nb=nb.astype(np.float16), gt=gt.astype(np.float16), n=len(outs))
 for p in paths: os.remove(p)
 print(name, 'ok')

@@ -156,7 +156,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
   const bool fine = P.fineMotion && P.motionRange > 0 && nNb > 0;   // 세밀한 모션: 한 장씩 노이즈를 줄인 프레임(3평면씩)과 4x4 화소 벡터
-  const int planes = nvOnly ? 3 : 3 * nU + 19 + (fine ? 3 * nU + nNb / 8 + 2 : 0) + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
+  const bool useAI = P.ai && P.aiAmt > 0.f && P.spatial && !nvOnly, aiNb = useAI || P.view >= 9;   // aiNb: AI 가 보는, 위치를 맞춘 앞뒤 프레임 (6 평면)
+  const int planes = nvOnly ? 3 : 3 * nU + 19 + (aiNb ? 6 : 0) + (fine ? 3 * nU + nNb / 8 + 2 : 0) + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
   const bool useME = P.motionRange > 0 && nNb > 0;
   const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
@@ -173,7 +174,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
   size_t budget = std::min(J.tileBytes, std::min(be.maxAllocBytes(), (size_t)6 << 30));
   // AI 보정: 가중치(한 번 올림) + 띠(NR_AI_STRIP 행) 작업 평면(해상도 단계마다 채널 수 x 2벌). 타일 평면과 따로 두어 타일 크기 계획을 바꾸지 않는다
-  const bool useAI = P.ai && P.aiAmt > 0.f && P.spatial && !nvOnly; size_t aiFloats = 0;
+  size_t aiFloats = 0;
   TilePlan tp; void* arena = nullptr; size_t offStat = 0; int attempts = 0;
   for (int attempt = 0; attempt < 8 && !arena; ++attempt) {
     attempts = attempt + 1;
@@ -255,7 +256,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oMVG = oMVP + nNb * bw * bh * 2, oMVGS = oMVG + nNb * 4;   // 타일 지배 모션 (이웃마다 gx, gy, valid, -), 그 계산용 임시 공간
     if (fb && oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5 + bw * bh > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
     const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oPR = oGd + (tg ? nU * px : 0);
-    const int cw4 = (ew + NR_DVC - 1) / NR_DVC, ch4 = (eh + NR_DVC - 1) / NR_DVC, oDV = oPR + (fine ? 3 * nU * px : 0), oEnd = oDV + (fine ? (nNb + 1) * cw4 * ch4 * 2 : 0);   // 벡터: 이웃마다 하나 + 임시 하나
+    const int cw4 = (ew + NR_DVC - 1) / NR_DVC, ch4 = (eh + NR_DVC - 1) / NR_DVC, oDV = oPR + (fine ? 3 * nU * px : 0), oAN = oDV + (fine ? (nNb + 1) * cw4 * ch4 * 2 : 0), oEnd = oAN + (aiNb ? 6 * px : 0);   // 벡터: 이웃마다 하나 + 임시 하나
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; } a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
@@ -459,6 +460,11 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       if (tg) { a.i[I_TGD] = oGd; a.f[F_TGD0] = K.tgD0 + P.tgOfs * K.tgSD; a.f[F_TGSKIP] = K.tgD0 + P.tgSkip * K.tgSD; a.f[F_TGINVT] = 1.f / std::max(1e-6f, P.tgW * K.tgSD); a.f[F_TGBIAS] = P.tgBias * K.tgSD; a.f[F_TGNW] = P.tgNW;
         a.f[F_TWD0] = K.twD0 + P.twOfs * K.twSD; a.f[F_TWINVT] = P.twW > 0.f ? 1.f / std::max(1e-6f, P.twW * K.twSD) : 0.f; }
       a.f[F_TCD0] = P.tcD0; a.f[F_TCINV] = P.tcW > 0.f ? 1.f / P.tcW : 0.f; a.f[F_TCMV] = P.tcMv;
+      if (aiNb) {                                               // AI 보정에 넘길 표본: 센터 바로 앞과 뒤(간격 2 이하에서 가장 가까운) 프레임
+        int sl[2] = { 0, 0 }, dl[2] = { 3, 3 };
+        for (int n = 1; n < nU; ++n) { const int d = frIdx[n] - J.centerIdx, q = d > 0 ? 1 : 0; if (std::abs(d) < dl[q] && !((farMask >> (n - 1)) & 1)) { dl[q] = std::abs(d); sl[q] = n; } }
+        a.i[I_AINB] = oAN; a.i[I_AINBS] = sl[0] | (sl[1] << 8);
+      }
       if (fine) { a.i[I_PR] = oPR; a.i[I_DV] = oDV; a.f[F_DVT] = P.dvT; a.f[F_DVF] = P.dvF; }
       // 넓은 영역 검사의 칸 평균 평면: 시간 필터가 끝날 때까지 비어 있는 작업 평면(oO, oS, oDB 는 붙어 있고 oN 은 따로)에 둔다. 자리가 모자라면(프레임이 많으면) 커널이 직접 평균한다
       const int wm1 = w2 ? 7 : 4;
@@ -535,7 +541,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       const int ax0 = std::max(0, cx - mFin - NR_AI_PAD) & ~3, ax1 = std::min((ew + 3) & ~3, (cx + cw + mFin + NR_AI_PAD + 3) & ~3), sw = ax1 - ax0, ay0 = std::max(0, cy - mFin) & ~3, ay1 = std::min(eh, cy + ch + mFin); int buf[3][2]; size_t bo = offAiS;   // 단계 l 의 두 버퍼: 합성곱마다 번갈아 쓰고, 내려가기 직전 결과는 올라올 때 더할 때까지 그대로 둔다
       for (int l = 0; l < 3; ++l) for (int q = 0; q < 2; ++q) { buf[l][q] = (int)bo; bo += (size_t)kAiCh[l] * (sw >> l) * (NR_AI_STRIP >> l); }
       for (int r0 = ay0 - NR_AI_PAD; r0 + NR_AI_PAD < ay1; r0 += NR_AI_STRIP - 2 * NR_AI_PAD) {
-        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OX] = ax0; fa.i[I_OY] = r0;
+        KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AINB] = oAN; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OX] = ax0; fa.i[I_OY] = r0;
         for (int c = 0; c < 3; ++c) fa.f[F_AIS0 + c] = P.sig0[c];
         be.launch(K_AI, sw, NR_AI_STRIP, fa, arena, arena, arena, arena);
         int lv = 0, cur = 0, skip[3] = {};
@@ -552,6 +558,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     }
     KArgs f = base(0); f.i[I_A] = oFr; f.i[I_B] = runS ? accOff : stageOff; f.i[I_C] = resOff; f.i[I_HASB] = runS ? 1 : 0; f.i[I_M] = oM;
     if (P.view == 8) { f.i[I_B] = oT; f.i[I_G] = oG; }
+    if (P.view >= 9) f.i[I_B] = oAN + 3 * (P.view - 9) * px;
     f.i[I_OX] = x0 - ex0; f.i[I_OY] = y0 - ey0; f.i[I_GX0] = x0; f.i[I_GY0] = y0; finishArgs(f);
     be.launch(K_FINISH, x1 - x0, y1 - y0, f, arena, cen.data, arena, J.dst.data);
   }
