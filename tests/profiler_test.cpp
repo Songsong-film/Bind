@@ -38,5 +38,9 @@ int main() {
     FrameF out; std::string e; bool ok = render_preview(st, fr, 2, 1000, 500, 1090, 590, 1190, 690, out, e);
     float before = noise_sigma_rect(fr[2], 0, 90, 90, 190, 190), after = noise_sigma_rect(out, 0, 0, 0, 100, 100);
     printf("preview ok=%d  noise before %.4f -> after %.4f (%.1f dB)\n", ok, before, after, 20 * std::log10(before / std::max(after, 1e-6f))); if (!ok || after > before * 0.5f) { ++fails; puts("FAIL preview"); } }
+  // 4) 자동 설정: 이웃 프레임이 있으면 앞뒤 1~2장 + AI 보정, 단일 프레임은 둘 다 끔
+  for (float s : { 0.001f, 0.01f, 0.05f }) { float sg[3][kBands]; for (auto& c : sg) for (float& v : c) v = s;
+    const AutoTune v = auto_tune(sg, true), one = auto_tune(sg, false); printf("auto settings sigma %.3f: temporal %d ai %d, single frame: temporal %d ai %d\n", s, v.temporal, v.ai, one.temporal, one.ai);
+    if (v.temporal < 1 || v.temporal > 2 || v.ai != 1 || one.temporal != 0 || one.ai != 0) { ++fails; puts("FAIL auto settings"); } }
   return fails ? 1 : 0;
 }
