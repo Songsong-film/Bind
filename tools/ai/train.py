@@ -5,7 +5,7 @@
 유지율의 이동 평균을 재고, 목표(--keepe, --keept, --tf)보다 낮은 동안만 그 항의 세기를 올린다(라그랑주 승수, 상한 keepw/keepf). 배치마다 relu 로 벌점을 주던 이전 방식은
 배치 잡음이 한쪽으로만 밀어 목표를 넘겼고, 그만큼 노이즈를 덜 지웠다. 움직이는 물체 표본(o*)에는 적용하지 않는다(물체 질감이 정답보다 날카로워짐).
 순전파는 bf16 자동 변환 + channels_last 로 돈다. AMX 가 있는 CPU 에서 약 7배 빨랐다.
-배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
+배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 은 2장 표본, 21~23 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
 공통: --prof PROFILE --val m56,y56,x70,s76. --cams 의 순서는 카메라 글자의 이름순(f, m, r, x, y)이다. 1~7 은 특징 10개, 네 카메라(PR #31), 8 부터는 시간 필터 결과를 더한 특징 14개, 다섯 카메라다.
   1) Kaiming 초기화에서 4000회 (F,Y,X), 이어서 약 9000회 (F,Y,X,M), --keepw 20 --keepf 40 --keept 0.8 --keepe 0.97                      # 이 스크립트의 이전 판 (배치마다 relu 벌점)
   2) 1 에서 --it 10000 --keepw 20 --keepf 20 --keept 0.8 --keepe 0.98 --out p1.pt
@@ -26,13 +26,18 @@
   13) --init a1.pt --it 7000 --lr 4e-4 --te y:0.9,x:0.98,r:0,h:0.98 --tf m:0.56,x:0.85,y:0.3,f:0.84,r:0,h:0.5 --cams 0.2,0.27,0.14,0.08,0.12,0.19 --teach V.pt:0.65:1:fmxy --out a2.pt   # 3000회 때와 7000회 때의 평균을 다음에 썼다
   14) --init (a2 의 3000회와 7000회 평균) --it 3500 --lr 2.5e-4 --te y:0.95,x:0.98,r:0,h:0.98 --tf m:0.56,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --cams (13 과 같음) --teach V.pt:0.65:2:fmrxy --out a3.pt
   15) export_weights.py a3.pt src/nr_ai_weights.h --scale 0.85
-지금 배포 가중치 (앞뒤 2장이 기본이 되어, 2장으로 만든 표본을 더했다). NAME_2 = 같은 센터를 앞뒤 2장(K = 2)으로 다시 만든 표본. 12~15 의 표본에서 _2 를 두 번, 4장 표본(H 전부, F 와 Y, X, M, R 의 일부)을 한 번씩 --train 에 넣는다. R 은 4장 표본만 있다.
+16~20 (앞뒤 2장이 기본이 되어, 2장으로 만든 표본을 더했다). NAME_2 = 같은 센터를 앞뒤 2장(K = 2)으로 다시 만든 표본. 12~15 의 표본에서 _2 를 두 번, 4장 표본(H 전부, F 와 Y, X, M, R 의 일부)을 한 번씩 --train 에 넣는다. R 은 4장 표본만 있다.
 공통: 12~15 의 공통 설정 + --te y:0.95,x:0.98,r:0,h:0.98 --cams 0.17,0.33,0.14,0.08,0.11,0.17 --teach a3.pt:0.85:2:fmrxy
   16) --init a3.pt, 움직임 표본(H)의 _2 만으로 짧게 -> p.pt. a3 와 p 의 가중치 평균 -> b0.pt   # p 만 쓰면 처음 보는 카메라(DJI)에서 크게 나빴다(루마 14.4 -> 11.1 dB)
   17) --init b0.pt --it 7000 (--lr 은 기록이 남지 않았다) --tf m:0.56,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --teachx _2 --out b1.pt   # 3000, 4000, 5000, 7000회의 평균을 다음에 썼다. ALEXA MINI 소파 천이 나빠짐(2장 11.1 -> 9.6 dB)
   18) --init (17 의 평균) --it 2800 --lr 2.5e-4 --tf m:0.5,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --teachx _2:fxy --out b2.pt   # MINI 는 2장 표본도 a3 에 묶고 약한 질감 목표를 낮춤
   19) (a3 + (18 의 1000회와 2800회 평균)) / 2 -> c.pt   # 18 만 쓰면 이미 깨끗한 평평한 면에 노이즈를 되살려 nr_ai_test 가 실패한다
   20) export_weights.py c.pt src/nr_ai_weights.h --scale 0.85
+지금 배포 가중치 (DJI Inspire 3 표본 d* 8개와 그 _2 를 더했다. gen_handheld.py, 평가 구역과 겹치지 않는 구역). 표본 구성은 16~20 과 같고 d 를 더한다. --cams 순서는 d, f, h, m, r, x, y
+공통: 12~15 의 공통 설정 + --cams 0.25,0.13,0.25,0.11,0.05,0.09,0.12 --teach c.pt:0.85:2:fhmrxy (2장 표본도 묶는다)
+  21) --init c.pt --it 4000 --lr 3e-4 --te d:0.98,y:0.95,x:0.98,r:0,h:0.98 --tf d:0.8,m:0.5,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --out d1.pt   # 1000회 때의 것을 다음에 썼다. 그 뒤로는 DJI 결을 과하게 살린다
+  22) --init (21 의 1000회) --it 2000 --lr 2e-4 --te d:0.96,(나머지 21 과 같음) --tf d:0.62,(나머지 21 과 같음) --out d2.pt
+  23) export_weights.py (22 의 1000회와 2000회 평균) src/nr_ai_weights.h --scale 0.85
 함정: RED DRAGON 에 유지율 목표를 주면(9) 얼굴이 과하게 선명해졌다(정답이 약간 흐리고 쓸 수 있는 패치가 적다). 10 에서는 목표를 끄고(r:0) 비율도 줄였다.
 함정: ALEXA MINI 의 약한 질감 목표를 높이면(0.65 이상) 평평한 면에 고주파 노이즈를 되살렸다. 삼각대 정답에 남은 고정 패턴 노이즈 탓으로 추정한다."""
 import sys, os, time, copy, queue, threading, argparse, numpy as np, torch
@@ -45,7 +50,7 @@ ap.add_argument('--teach', default='', help='기준 모델:배율:세기:카메�
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.manual_seed(0)
 prof = read_prof(a.prof)
-def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrh' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), 나머지 = DSCF3615
+def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrhd' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON, d* = DJI Inspire 3 (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), 나머지 = DSCF3615
 def load(n):
     # x, o, t, nb, gt 는 float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
     src = os.path.join(a.ds, '%s.npz' % n); z = np.load(src); d = dict(n=float(z['n']))
@@ -113,7 +118,7 @@ def batch(rng):
     P = [[] for _ in range(5)]; V = []; TC = []; CM = []   # TC: 기준 모델을 쓰는 원소.  CM: 배치 원소마다 카메라 묶음, 유지율 제어에서 빼는 표본(움직이는 물체 o*)은 None
     for _ in range(a.bs):
         n = tr[rng.integers(len(tr))] if CP is None else (lambda L: L[rng.integers(len(L))])(CG[CK[rng.choice(len(CK), p=np.array(CP) / sum(CP))]])
-        L = keep[n][int(rng.random() < 0.5)]; y, x = L[rng.integers(len(L))]; CM.append(None if n.startswith('o') else cam(n)); V.append(D[n]['w']); TC.append(bool(a.teach) and CM[-1] is not None and CM[-1] in TCAM and not (a.teachx and n.endswith(a.teachx.split(':')[0]) and cam(n) in (a.teachx + ':fhmrxy').split(':')[1]))
+        L = keep[n][int(rng.random() < 0.5)]; y, x = L[rng.integers(len(L))]; CM.append(None if n.startswith('o') else cam(n)); V.append(D[n]['w']); TC.append(bool(a.teach) and CM[-1] is not None and CM[-1] in TCAM and not (a.teachx and n.endswith(a.teachx.split(':')[0]) and cam(n) in (a.teachx + ':dfhmrxy').split(':')[1]))
         C = list(cut(D[n], y, x, ps, ps))
         if a.gauge > 0 or a.ljit > 0:   # 같은 노이즈라도 기준값(곡선이 1 인 밝기)은 카메라마다 다르다. 처음 보는 카메라에서 특징이 학습 범위를 벗어나지 않게 흔든다
             C[0] = C[0].copy(); C[0][..., [0, 1, 2, 6, 7, 8]] *= np.float32(np.exp(rng.uniform(-a.gauge, a.gauge))); C[0][..., 9] += np.float32(rng.uniform(-a.ljit, a.ljit))
