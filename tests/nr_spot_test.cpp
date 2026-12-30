@@ -51,5 +51,22 @@ int main() {
     float g[kBands]; white_band_gain(g); double gt = 0; for (float v : g) gt += v * v; const double truth = level(kPeak) * 1.6 * std::sqrt(gt), spotS = at(sg, cv, 0.165f), wholeS = at(w, cw, 0.165f), br = at(sg, cv, 0.75f), brW = at(w, cw, 0.75f);
     std::printf("profile: spot %.4f (true %.4f x1.15, whole-frame profile %.4f)  bright area %.4f (whole-frame profile %.4f)\n", spotS, truth, wholeS, br, brW);
     check(ok && info.temporal && spotS > truth * 1.0 && spotS < truth * 1.35, "noise level at the spot"); check(ok && br < brW * 1.05, "bright area is not over-estimated"); }
+  // 고정 촬영: 노이즈와 움직이는 피사체(화면 왼쪽 일부)가 있어도 배경이 멈춰 있으면 true. 화면 전체가 프레임마다 1.5 px 이상 움직이거나, 움직이는 피사체가 화면 대부분이거나, 무늬가 없거나, 같은 프레임이면 false
+  { auto shot = [](float dx, float amp, int seed, int mover = 0, float mx = 0) { F f((size_t)W * H * 4, 1.f); std::mt19937 g(seed); std::normal_distribution<float> n(0.f, 0.012f);
+      for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { const float q = x + (x < mover ? mx : dx), s = 0.35f + amp * std::sin(q * 0.05f + y * 0.02f) * std::sin(y * 0.06f - q * 0.013f); for (int c = 0; c < 3; ++c) f[((size_t)y * W + x) * 4 + c] = s + n(g); } return f; };
+    auto tri = [&](float dx, float amp, int mover = 0, float mx = 0) { const F c = shot(0, amp, 1), p = shot(-dx, amp, 2, mover, -mx), q = shot(dx, amp, 3, mover, mx); const ImgRef nb[2] = { image(p), image(q) }; return tripod_cpu(image(c), 0, nb, 2); };
+    check(tri(0.f, 0.08f) && tri(0.1f, 0.08f), "tripod shot"); check(!tri(1.5f, 0.08f) && !tri(9.f, 0.08f), "moving camera is not a tripod shot"); check(tri(0.f, 0.08f, W / 4, 4.f), "tripod shot with a moving subject");
+    check(!tri(0.f, 0.08f, W * 3 / 4, 4.f), "subject motion over most of the picture"); check(!tri(0.f, 0.f), "flat picture: undecided"); check(!tripod_cpu(imgA, 0, &imgA, 1), "duplicate frame: undecided");
+    // 분석 창의 이웃 프레임은 일부 영역만 있다: 그 영역만 비교해야 한다
+    { const F c = shot(0, 0.08f, 1), p = shot(0, 0.08f, 2); const ImgRef part{ (void*)&p[((size_t)256 * W + 128) * 4], W * 16, 128, 256, 128 + 640, 256 + 384 }; float mv, st; check(tripod_cpu(image(c), 0, &part, 1, &mv, &st) && mv < 0.4f && st > 0.8f, "neighbour that covers only a part of the frame"); }
+    // 클립 훑기: 앞의 1/5 만 카메라가 움직이면 고정 촬영, 절반이 움직이면 아니다
+    auto clip = [&](int moving, float slow = 0) { ScanHost h; h.release = [](void* p) { delete (F*)p; }; h.progress = [](int, int) { return true; }; h.get = [&, moving](double t, ImgRef& r, void*& p) { F* f = new F(shot(t < moving ? 3.f * (float)(t - moving) : slow * (float)t, 0.08f, 200 + (int)t)); r = image(*f); p = f; return true; };
+      ScanResult r; const bool ok = scan_noisiest(0, 60, 30, 0, h, r); std::printf("clip: camera moves for %d of 61 frames, then drifts %.2f px per frame -> still %d moving %d\n", moving, slow, r.camStill, r.camMoved); return ok && r.tripod(false); };
+    check(clip(12), "clip that is locked after a short move"); check(!clip(32), "clip that moves half of the time"); check(!clip(61), "moving clip"); check(!clip(0, 0.2f), "slow drift adds up over the clip"); check(clip(0, 0.03f), "clip that is almost perfectly still");
+    // 자동 프레임 수: 움직이는 영상은 2장까지(사용자 결정), 고정 촬영은 노이즈가 적으면 4장, 보통 이상이면 7장, 단일 프레임은 0
+    const float sg[3][kBands] = { { 0.02f, 0.01f, 0.005f, 0.002f, 0.001f } }, lo[3][kBands] = { { 0.002f, 0.001f, 0.0005f, 0.0002f, 0.0001f } }; const AutoTuneCoef k;
+    check(auto_tune(sg, true).temporal == 2 && auto_tune(sg, true, k, true).temporal == 7 && auto_tune(sg, false, k, true).temporal == 0, "auto frames: moving 2, locked 7, single frame 0");
+    std::printf("auto frames, very little noise: moving %d, locked %d\n", auto_tune(lo, true).temporal, auto_tune(lo, true, k, true).temporal); check(auto_tune(lo, true, k, true).temporal == 4, "auto frames: locked shot with little noise 4");
+    AutoTune m = auto_tune(sg, true), t = auto_tune(sg, true, k, true); check(m.lumaNR == t.lumaNR && m.chromaNR == t.chromaNR && m.detail == t.detail && m.ai == t.ai, "a locked shot changes nothing but the frame count"); }
   std::puts(fails ? "FAILED" : "all ok"); return fails ? 1 : 0;
 }

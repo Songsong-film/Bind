@@ -22,7 +22,7 @@ namespace nr {
 //          motion(0 Off/1 8px/2 16px/3 32px) noiseLevel(%, -50..+50) coarse(%) genericNoise(%) flicker(%) repeat(%) dust(0/1) view(0..7, 학습 표본용: 8 = 시간 필터 결과, 9/10 = 위치를 맞춘 앞/뒤 프레임)
 //          (채널 노이즈 보기, view 4 Y / 5 Cr / 6 Cb / 7 세 패널) nvSrc(0 입력/1 결과) nvGain(%) nvPos(%, 세 패널의 띠 위치) nvLabel(0/1)
 //          ai(0/1) AI 보정(작은 CNN, GPU 권장) aiAmt(%, 기본 100)
-//          hasProfile(0/1) profTemporal(0/1) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats) curveC(8 floats, 색차 곡선; 없으면 curve)
+//          hasProfile(0/1) profTemporal(0/1) locked(0/1, 자동 분석이 고정 촬영으로 판정: 먼 프레임을 더 쓴다) sigma(15 floats: Y[5] Cb[5] Cr[5]) curve(8 floats) curveC(8 floats, 색차 곡선; 없으면 curve)
 // 거친 대역 σ 상한(공간 추정 프로파일 전용): 질감/큰 구조(커튼 주름 등)가 평탄 영역 측정에 섞이면 거친 대역 σ가 화이트 노이즈 이론값보다
 // 수십 배 커져 신호를 노이즈로 오인해 지운다. 가는 대역(b1)에서 외삽한 이론값의 배수로 상한을 둔다. 루마는 보수적으로, 색차는 저주파 노이즈가 흔하므로 느슨하게.
 // params_from_settings(렌더)와 auto_tune(노이즈 정도 판단)이 같은 값을 보도록 한 곳에 둔다.
@@ -99,7 +99,9 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.ncT = (float)kv_d(kv, "ncT", 2.0); P.ncW = (float)kv_d(kv, "ncW", 0.5);
   P.tFar = (int)kv_d(kv, "tFar", 4);
   P.tFarR = (float)kv_d(kv, "tFarR", 2.5);
-  P.tFarS = (float)kv_d(kv, "tFarS", 0.1);
+  // 먼 프레임을 쓸 수 있는 움직임 비율의 상한. 이 비율은 노이즈가 프로파일보다 큰 어두운 곳도 움직임으로 세므로 고정 촬영에서도 0.1 을 넘는다(실측 F-log2 0.13~0.16, ALEXA MINI 0.10~0.29).
+  // 자동 분석이 카메라가 멈춘 것을 확인했으면(locked) 0.35 까지 허용한다. 카메라가 움직이는 동안은 이보다 크다(실측 0.43 이상)
+  P.tFarS = (float)kv_d(kv, "tFarS", kv_d(kv, "hasProfile", 0) > 0.5 && kv_d(kv, "locked", 0) > 0.5 ? 0.35 : 0.1);
   P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
   // 8x8 DCT 위너(dctw): NLM + 웨이블릿 결과를 파일럿으로 삼아, 시간 필터 결과를 겹치는 8x8 DCT 계수마다 위너 이득으로 다시 거른다(Balanced 4px, High 2px 간격).
@@ -130,7 +132,8 @@ inline int effective_radius(const KV& kv) {
 // 루마 노이즈 총량(sigma)에서 0..1 의 "노이즈 정도" t 를 구하고(0.3% -> 0, 2.4% -> 1) 제거량·시간 프레임 수·디테일 보호를 정한다.
 // hasNeighbours = false(단일 프레임/정지 이미지)면 시간 필터는 0.
 struct AutoTune { double lumaNR, chromaNR, detail; int temporal, ai; };   // ai: 이웃 프레임이 있으면 AI 보정을 켠다 (앞뒤 2장으로 줄어든 시간 평균을 메운다). 파라미터 기본값은 끔 그대로라 저장된 프로젝트의 결과는 바뀌지 않는다
-constexpr int kAutoMaxR = 2;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 2장 = 5프레임, 움직임 많은 영상 기준. 사용자 결정 2026-12-28, 이전 4). 고정 촬영에서 더 줄이려면 사용자가 직접 올린다(렌더 시간·메모리 증가).
+constexpr int kAutoMaxR = 2;   // 자동 설정의 시간 필터 반경 상한 (센터 양쪽 2장 = 5프레임, 움직임 많은 영상 기준. 사용자 결정 2026-12-28, 이전 4). 고정 촬영은 kAutoMaxRTripod. 그 이상은 사용자가 직접 올린다(렌더 시간·메모리 증가).
+constexpr int kAutoMaxRTripod = 7;   // 고정 촬영(ProfileInfo::tripod)의 상한 (15프레임). 멈춘 배경은 먼 프레임도 그대로 겹쳐 노이즈가 줄고 약한 결이 더 남는다. 움직이는 촬영은 이득이 없다
 // auto_tune 계수. 기본값이 출시 값이고, tests/nr_real_eval, nr_bench 가 값을 바꿔 가며 비교할 때만 다른 값을 넘긴다.
 //  still = 단일 프레임(정지 이미지): 실촬영 노이즈/기준 쌍(tools/fetch_real_noise.py, NIND)으로 조정. video = 이웃 프레임 있음: 합성 벤치 + 삼각대 실촬영(F-log2 ISO 6400, tools/static_eval.py)으로 조정. 시간 프레임 수와 루마 제거량을 늘려도 디테일 지표(keep)가 거의 그대로라 강하게 잡았다(docs/DEV_GUIDE_KO.md 8장).
 //  t = clamp(log2(s / sRef) / tDiv, tMin, 1)  (s = 루마 노이즈 총량 σ).  제거량 = clamp(base + slope * t, [min, max]) (%)
@@ -155,7 +158,7 @@ inline bool set_auto_tune_coef(AutoTuneCoef& k, const std::string& name, double 
   for (auto& e : arr) { size_t n = std::strlen(e.n); if (f.compare(0, n, e.n) == 0 && f.size() == n + 1 && f[n] >= '0' && f[n] < '0' + e.len) { e.p[f[n] - '0'] = v; return true; } }
   return false;
 }
-inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours, const AutoTuneCoef& k = AutoTuneCoef()) {
+inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours, const AutoTuneCoef& k = AutoTuneCoef(), bool tripod = false) {
   const AutoTuneMode& m = hasNeighbours ? k.video : k.still;
   // 공간 추정 프로파일은 렌더가 쓰는 것과 같은 상한을 거친 값으로 판단한다. 프레임 간 차이 프로파일(이웃 프레임 있음)은 오염이 없다.
   float eff[3][kBands]; for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) eff[c][b] = sg[c][b];
@@ -168,7 +171,8 @@ inline AutoTune auto_tune(const float sg[3][kBands], bool hasNeighbours, const A
   // 동영상(이웃 프레임 있음): 시간 필터가 노이즈 대부분을 지우므로 공간 제거량을 낮춰 디테일 우선. 단일 프레임은 공간 필터가 주 수단
   AutoTune r; r.lumaNR = lin(m.luma); r.chromaNR = lin(m.chroma);
   r.detail = m.detail[0] + m.detail[1] * std::min(1.0, std::max(0.0, t));
-  r.temporal = hasNeighbours ? std::max(1, std::min(kAutoMaxR, (int)std::lround(m.temporal[0] + m.temporal[1] * std::max(0.0, t)))) : 0;
+  const int maxR = tripod ? kAutoMaxRTripod : kAutoMaxR; const double want = (m.temporal[0] + m.temporal[1] * std::max(0.0, t)) * maxR / kAutoMaxR;   // 고정 촬영은 같은 비율로 늘린다
+  r.temporal = hasNeighbours ? std::max(1, std::min(maxR, (int)std::lround(want))) : 0;
   r.ai = hasNeighbours ? 1 : 0;
   return r;
 }
