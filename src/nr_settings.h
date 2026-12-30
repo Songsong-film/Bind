@@ -100,7 +100,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.tFar = (int)kv_d(kv, "tFar", 4);
   P.tFarR = (float)kv_d(kv, "tFarR", 2.5);
   // 먼 프레임을 쓸 수 있는 움직임 비율의 상한. 이 비율은 노이즈가 프로파일보다 큰 어두운 곳도 움직임으로 세므로 고정 촬영에서도 0.1 을 넘는다(실측 F-log2 0.13~0.16, ALEXA MINI 0.10~0.29).
-  // 자동 분석이 카메라가 멈춘 것을 확인했으면(locked) 0.35 까지 허용한다. 카메라가 움직이는 동안은 이보다 크다(실측 0.43 이상)
+  // 자동 분석이 카메라가 멈춘 것을 확인했으면(locked) 0.35 까지 허용한다. 움직이는 촬영도 0.19~0.49 라(실측, 간격 4장) 이 값만으로는 고정 촬영과 가를 수 없다. 카메라의 움직임은 tripod_cpu 가 판정한다
   P.tFarS = (float)kv_d(kv, "tFarS", kv_d(kv, "hasProfile", 0) > 0.5 && kv_d(kv, "locked", 0) > 0.5 ? 0.35 : 0.1);
   P.meBias = (float)kv_d(kv, "meBias", 0.03); P.meZeroC = (float)kv_d(kv, "meZC", 0.5); P.meZeroF = (float)kv_d(kv, "meZF", 0.5);
   P.tGuide = tg ? 1 : 0; P.tgW = (float)kv_d(kv, "tgW", 6.0); P.tgOfs = (float)kv_d(kv, "tgOfs", 3.0); P.tgBias = (float)kv_d(kv, "tgBias", 1.0); P.tgSkip = (float)kv_d(kv, "tgSkip", 2.0); P.tgNW = (float)kv_d(kv, "tgNW", 0.6);
