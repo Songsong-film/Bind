@@ -169,6 +169,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool dbk = P.deblock && !nvOnly;                     // 압축 블록 디블로킹: 센터 프레임 격자 통계(띠별) + 격자 표
   const int dbNB = std::max((H + 15) / 16, (W + 31) / 32) + 1;
   const size_t dbFloats = dbk ? (size_t)2 * dbNB * NR_DBROW + NR_DBINFO : 0;
+  const size_t binFloats = nNb > 0 && P.tScMax > 0.f ? (size_t)((cols + 1) / 2 * 2) * ((rows + 1) / 2) : 0;   // k_stats 가 표본별 히스토그램 칸 번호를 잠시 두는 곳 (그림 크기로 정해진다, 최대 약 23만 값)
   const size_t statFloats = (size_t)nU * ((size_t)rows * NR_STATROW + NR_INFO_STRIDE) + dbFloats;
 
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
@@ -178,7 +179,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   TilePlan tp; void* arena = nullptr; size_t offStat = 0; int attempts = 0;
   for (int attempt = 0; attempt < 8 && !arena; ++attempt) {
     attempts = attempt + 1;
-    tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = tp.extPx * planes;
+    tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = std::max(tp.extPx * planes, binFloats);   // 렌더 창이 아주 작으면 타일 평면이 칸 번호보다 작다
     aiFloats = useAI ? (size_t)kAiWeightCount + (size_t)2 * (kAiCh[0] + kAiCh[1] / 4 + kAiCh[2] / 16) * (tp.coreW + 2 * Hh + 36) * NR_AI_STRIP : 0;
     if (offStat + statFloats + aiFloats >= (size_t)0x7fffffff) { budget /= 2; continue; }   // 커널 오프셋은 32비트
     arena = be.alloc(offStat + statFloats + aiFloats);
@@ -208,7 +209,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; }
       a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax; a.f[F_FWDG] = 4.f * K.tgQ;
       a.i[I_STAT] = (int)(offStat + (size_t)f * rows * NR_STATROW); setImg(a, I_SRC_C, cen); setImg(a, I_SRC_F, fr[f]);
-      a.i[I_C] = 0;                                            // 표본별 히스토그램 칸 번호: 아직 비어 있는 타일 평면의 앞부분 (표본 하나에 1 이하, 최대 약 10만 값)
+      a.i[I_C] = 0;                                            // 표본별 히스토그램 칸 번호: 아직 비어 있는 타일 평면의 앞부분 (binFloats)
       if (P.tScMax > 0.f) { const int run = NR_STATRUN(stride); a.i[I_FIRST] = 1; be.launch(K_STATS, (cols + run - 1) / run, (rows + 1) / 2, a, arena, cen.data, fr[f].data, arena); a.i[I_FIRST] = 0; }
       be.launch(K_STATS, 1, rows, a, arena, cen.data, fr[f].data, arena);
     }
