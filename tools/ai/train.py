@@ -4,8 +4,8 @@
 디테일 유지율 제어(--keepw, --keepf): MSE 만으로 학습하면 불확실한 미세 디테일을 줄여(위너 수축) keep 이 엔진보다 낮아진다. 카메라 묶음·윤곽/약한 질감·대역마다
 유지율의 이동 평균을 재고, 목표(--keepe, --keept, --tf)보다 낮은 동안만 그 항의 세기를 올린다(라그랑주 승수, 상한 keepw/keepf). 배치마다 relu 로 벌점을 주던 이전 방식은
 배치 잡음이 한쪽으로만 밀어 목표를 넘겼고, 그만큼 노이즈를 덜 지웠다. 움직이는 물체 표본(o*)에는 적용하지 않는다(물체 질감이 정답보다 날카로워짐).
-순전파는 bf16 자동 변환 + channels_last 로 돈다. AMX 가 있는 CPU 에서 약 7배 빨랐다.
-배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 은 2장 표본, 21~23 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
+순전파는 channels_last 로, AMX 가 있는 CPU 에서는 bf16 자동 변환까지 써서 돈다(약 7배 빠르다). AMX 가 없으면 float32 로 돈다.
+배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 은 2장 표본, 21~23 은 DJI, 24~28 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
 공통: --prof PROFILE --val m56,y56,x70,s76. --cams 의 순서는 카메라 글자의 이름순(f, m, r, x, y)이다. 1~7 은 특징 10개, 네 카메라(PR #31), 8 부터는 시간 필터 결과를 더한 특징 14개, 다섯 카메라다.
   1) Kaiming 초기화에서 4000회 (F,Y,X), 이어서 약 9000회 (F,Y,X,M), --keepw 20 --keepf 40 --keept 0.8 --keepe 0.97                      # 이 스크립트의 이전 판 (배치마다 relu 벌점)
   2) 1 에서 --it 10000 --keepw 20 --keepf 20 --keept 0.8 --keepe 0.98 --out p1.pt
@@ -33,11 +33,18 @@
   18) --init (17 의 평균) --it 2800 --lr 2.5e-4 --tf m:0.5,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --teachx _2:fxy --out b2.pt   # MINI 는 2장 표본도 a3 에 묶고 약한 질감 목표를 낮춤
   19) (a3 + (18 의 1000회와 2800회 평균)) / 2 -> c.pt   # 18 만 쓰면 이미 깨끗한 평평한 면에 노이즈를 되살려 nr_ai_test 가 실패한다
   20) export_weights.py c.pt src/nr_ai_weights.h --scale 0.85
-지금 배포 가중치 (DJI Inspire 3 표본 d* 8개와 그 _2 를 더했다. gen_handheld.py, 평가 구역과 겹치지 않는 구역). 표본 구성은 16~20 과 같고 d 를 더한다. --cams 순서는 d, f, h, m, r, x, y
+21~23 (DJI Inspire 3 표본 d* 8개와 그 _2 를 더했다. gen_handheld.py, 평가 구역과 겹치지 않는 구역). 표본 구성은 16~20 과 같고 d 를 더한다. --cams 순서는 d, f, h, m, r, x, y
 공통: 12~15 의 공통 설정 + --cams 0.25,0.13,0.25,0.11,0.05,0.09,0.12 --teach c.pt:0.85:2:fhmrxy (2장 표본도 묶는다)
   21) --init c.pt --it 4000 --lr 3e-4 --te d:0.98,y:0.95,x:0.98,r:0,h:0.98 --tf d:0.8,m:0.5,x:0.85,y:0.3,f:0.72,r:0,h:0.5 --out d1.pt   # 1000회 때의 것을 다음에 썼다. 그 뒤로는 DJI 결을 과하게 살린다
   22) --init (21 의 1000회) --it 2000 --lr 2e-4 --te d:0.96,(나머지 21 과 같음) --tf d:0.62,(나머지 21 과 같음) --out d2.pt
   23) export_weights.py (22 의 1000회와 2000회 평균) src/nr_ai_weights.h --scale 0.85
+지금 배포 가중치 (처음 보는 카메라에서 손해를 줄이도록, 카메라 과정을 흉내 낸 표본 U = u0..u637 을 더했다. gen_camera.py). c.pt = 19, d.pt = 22 의 평균(23 이 내보낸 것). 표본은 21~23 과 같고 U 를 더한다. --cams 순서는 d, f, h, m, r, u, x, y
+공통: --ps 96 --bs 24 --mg 8 --clip 1 --ema 0.9995 --gauge 0.3 --ljit 0.25 --keepw 40 --keepf 20 --lf 10
+  24) DJI 를 빼고 --init c.pt 에서 1000회(--lf 0), 이어서 2000회(--lf 10) -> e.pt   # --lf 가 없으면 U 로 배워도 처음 보는 카메라에서 넓은 면의 밝기를 옮긴다. DJI 를 안 배우고도 DJI 가 d.pt 와 거의 같았다
+  25) --init e.pt --it 14000 --lr 5e-4 --cams 0.08,0.1,0.15,0.09,0.05,0.37,0.08,0.08 --te d:0.95,f:0.98,y:0.9,x:0.98,h:0.98,u:0.98,r:0,m:0.985 --tf d:0.6,f:0.75,m:0.6,x:0.8,y:0.1,h:0.5,u:0.7,r:0 --out f.pt   # 8000회에서 멈춤. 모든 카메라에 --lf 를 걸어 아는 카메라의 색이 0.3 dB 나빠졌다
+  26) --init (f x 0.75 + d x 0.25) --it 14000 --lr 4e-4 --lfc uhm --cams 0.09,0.1,0.15,0.1,0.05,0.34,0.08,0.09 --te d:0.96,f:0.98,y:0.93,x:0.98,h:0.98,u:0.99,r:0,m:0.99 --tf d:0.65,f:0.75,m:0.65,x:0.8,y:0.1,h:0.5,u:0.75,r:0 --teach d.pt:0.85:1:frxy --out g.pt   # 12000, 13000, 14000회의 평균을 다음에 썼다. m:0.65 가 높아 ALEXA MINI 쿠션에 노이즈를 되살렸다
+  27) --init (26 의 평균) --it 4000 --lr 2.5e-4 --lfc uh --cams 0.09,0.1,0.15,0.12,0.05,0.33,0.07,0.09 --te d:0.96,f:0.98,y:0.85,x:0.98,h:0.98,u:0.99,r:0,m:0.98 --tf d:0.65,f:0.68,m:0.5,x:0.8,y:0.1,h:0.5,u:0.75,r:0 --teach d.pt:0.85:1:fmrxy --out i.pt
+  28) export_weights.py (27 의 2000, 3000, 4000회 평균) src/nr_ai_weights.h --scale 0.85
 함정: RED DRAGON 에 유지율 목표를 주면(9) 얼굴이 과하게 선명해졌다(정답이 약간 흐리고 쓸 수 있는 패치가 적다). 10 에서는 목표를 끄고(r:0) 비율도 줄였다.
 함정: ALEXA MINI 의 약한 질감 목표를 높이면(0.65 이상) 평평한 면에 고주파 노이즈를 되살렸다. 삼각대 정답에 남은 고정 패턴 노이즈 탓으로 추정한다."""
 import sys, os, time, copy, queue, threading, argparse, numpy as np, torch
@@ -46,11 +53,11 @@ ap = argparse.ArgumentParser(); ap.add_argument('--it', type=int, default=6000);
 ap.add_argument('--ps', type=int, default=64); ap.add_argument('--bs', type=int, default=24); ap.add_argument('--lr', type=float, default=1e-3); ap.add_argument('--out', default='m.pt'); ap.add_argument('--prof', required=True); ap.add_argument('--ds', default='/tmp/ai/ds')
 ap.add_argument('--cams', default='', help='카메라 묶음(이름순)마다 뽑는 비율, 예: 0.5,0.5 (비우면 표본마다 같은 확률)'); ap.add_argument('--init', default=''); ap.add_argument('--keepw', type=float, default=0.0); ap.add_argument('--keepf', type=float, default=0.0, help='약한 질감 항의 최대 세기 (--keepw 는 윤곽)'); ap.add_argument('--keept', type=float, default=0.85, help='약한 질감 유지율 목표'); ap.add_argument('--keepe', type=float, default=1.0, help='윤곽 유지율 목표'); ap.add_argument('--faint', default='0.25,1'); ap.add_argument('--kb2', type=float, default=0.5)
 ap.add_argument('--gauge', type=float, default=0.0, help='특징 흔들기: 프로파일 기준값(특징 0-2, 6-8)에 exp(U(-g, g)) 를 곱한다'); ap.add_argument('--ljit', type=float, default=0.0, help='밝기 특징에 U(-v, v) 를 더한다')
-ap.add_argument('--teach', default='', help='기준 모델:배율:세기:카메라글자들, 예: V.pt:0.65:0.5:fmxy. 그 카메라의 패치에서는 기준 모델의 출력에서 멀어지는 것도 손실로 센다(이미 잘하던 장면 지키기)'); ap.add_argument('--teachx', default='', help='이름이 이것으로 끝나는 표본은 --teach 에서 뺀다 (예: _2 = 앞뒤 2장으로 만든 표본). 뒤에 :카메라글자들 을 붙이면 그 카메라만 뺀다'); ap.add_argument('--nbdrop', type=float, default=0.05, help='앞 / 뒤 프레임 특징을 지우는 확률 (각각)'); ap.add_argument('--tf', default='', help='카메라별 약한 질감 목표, 예: m:0.6,f:0.8 (없으면 --keept)'); ap.add_argument('--te', default='', help='카메라별 윤곽 목표 (없으면 --keepe)'); ap.add_argument('--eta', type=float, default=0.1, help='세기를 조절하는 속도'); ap.add_argument('--mg', type=int, default=0, help='손실에서 빼는 패치 가장자리 화소'); ap.add_argument('--ema', type=float, default=0.0, help='가중치 이동 평균 (저장·평가에 쓴다)'); ap.add_argument('--clip', type=float, default=0.0, help='기울기 크기 상한')
+ap.add_argument('--teach', default='', help='기준 모델:배율:세기:카메라글자들, 예: V.pt:0.65:0.5:fmxy. 그 카메라의 패치에서는 기준 모델의 출력에서 멀어지는 것도 손실로 센다(이미 잘하던 장면 지키기)'); ap.add_argument('--teachx', default='', help='이름이 이것으로 끝나는 표본은 --teach 에서 뺀다 (예: _2 = 앞뒤 2장으로 만든 표본). 뒤에 :카메라글자들 을 붙이면 그 카메라만 뺀다'); ap.add_argument('--nbdrop', type=float, default=0.05, help='앞 / 뒤 프레임 특징을 지우는 확률 (각각)'); ap.add_argument('--tf', default='', help='카메라별 약한 질감 목표, 예: m:0.6,f:0.8 (없으면 --keept)'); ap.add_argument('--te', default='', help='카메라별 윤곽 목표 (없으면 --keepe)'); ap.add_argument('--lf', type=float, default=0.0, help='보정의 저주파(루마 32, 색 64 화소 평균, 노이즈 단위)를 0 으로 당기는 세기. 없으면 처음 보는 카메라에서 넓은 면의 밝기와 색을 옮긴다'); ap.add_argument('--lfc', default='dfhmruxy', help='--lf 를 적용할 카메라 글자들'); ap.add_argument('--eta', type=float, default=0.1, help='세기를 조절하는 속도'); ap.add_argument('--mg', type=int, default=0, help='손실에서 빼는 패치 가장자리 화소'); ap.add_argument('--ema', type=float, default=0.0, help='가중치 이동 평균 (저장·평가에 쓴다)'); ap.add_argument('--clip', type=float, default=0.0, help='기울기 크기 상한')
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.manual_seed(0)
 prof = read_prof(a.prof)
-def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrhd' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON, d* = DJI Inspire 3 (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), 나머지 = DSCF3615
+def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrhdu' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON, d* = DJI Inspire 3 (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), u* = 카메라 과정을 흉내 낸 표본 (gen_camera.py), 나머지 = DSCF3615
 def load(n):
     # x, o, t, nb, gt 는 float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
     src = os.path.join(a.ds, '%s.npz' % n); z = np.load(src); d = dict(n=float(z['n']))
@@ -70,6 +77,7 @@ names = sorted(set(a.train.split(',') + a.val.split(','))); D = {}
 t0 = time.time()
 for n in names: D[n] = load(n)
 print('loaded %d samples %.0fs' % (len(D), time.time() - t0), flush=True)
+AMP = 'amx_bf16' in (open('/proc/cpuinfo').read() if os.path.exists('/proc/cpuinfo') else '')   # AMX 가 없는 CPU 에서 bf16 은 float32 보다 약 4배 느리다
 ps = a.ps; tr = a.train.split(','); keep = {}
 def boxsum(m): c = np.zeros((m.shape[0] + 1, m.shape[1] + 1), np.float64); c[1:, 1:] = m.astype(np.float64).cumsum(0).cumsum(1); return c
 for n in tr:   # 평가 크롭 밖의 패치. 화면이 바뀌는 곳(입력-정답 오차가 중앙값의 3배 이상)과 정답이 유효하지 않은 곳은 뺀다
@@ -118,7 +126,7 @@ def batch(rng):
     P = [[] for _ in range(5)]; V = []; TC = []; CM = []   # TC: 기준 모델을 쓰는 원소.  CM: 배치 원소마다 카메라 묶음, 유지율 제어에서 빼는 표본(움직이는 물체 o*)은 None
     for _ in range(a.bs):
         n = tr[rng.integers(len(tr))] if CP is None else (lambda L: L[rng.integers(len(L))])(CG[CK[rng.choice(len(CK), p=np.array(CP) / sum(CP))]])
-        L = keep[n][int(rng.random() < 0.5)]; y, x = L[rng.integers(len(L))]; CM.append(None if n.startswith('o') else cam(n)); V.append(D[n]['w']); TC.append(bool(a.teach) and CM[-1] is not None and CM[-1] in TCAM and not (a.teachx and n.endswith(a.teachx.split(':')[0]) and cam(n) in (a.teachx + ':dfhmrxy').split(':')[1]))
+        L = keep[n][int(rng.random() < 0.5)]; y, x = L[rng.integers(len(L))]; CM.append(None if n.startswith('o') else cam(n)); V.append(D[n]['w']); TC.append(bool(a.teach) and CM[-1] is not None and CM[-1] in TCAM and not (a.teachx and n.endswith(a.teachx.split(':')[0]) and cam(n) in (a.teachx + ':dfhmruxy').split(':')[1]))
         C = list(cut(D[n], y, x, ps, ps))
         if a.gauge > 0 or a.ljit > 0:   # 같은 노이즈라도 기준값(곡선이 1 인 밝기)은 카메라마다 다르다. 처음 보는 카메라에서 특징이 학습 범위를 벗어나지 않게 흔든다
             C[0] = C[0].copy(); C[0][..., [0, 1, 2, 6, 7, 8]] *= np.float32(np.exp(rng.uniform(-a.gauge, a.gauge))); C[0][..., 9] += np.float32(rng.uniform(-a.ljit, a.ljit))
@@ -135,7 +143,7 @@ def evaluate(net):
     with torch.no_grad():
         for n in a.val.split(','):
             d = D[n]; ein = eo = ea = ci = co = ca = 0; nn_ = d['n']; H, W = d['x'].shape[:2]; m = 24
-            for x0, y0, cw, ch in d['hold']:
+            for x0, y0, cw, ch in d['hold'] or [(0, 0, W, H)]:   # 평가 구역이 없는 표본(u*)은 화면 전체
                 Y0, X0 = max(0, y0 - 16) // 4 * 4, max(0, x0 - 16) // 4 * 4   # 망의 입력 크기는 4의 배수
                 Y1, X1 = Y0 + (min(H, y0 + ch + 16) - Y0) // 4 * 4, X0 + (min(W, x0 + cw + 16) - X0) // 4 * 4; f, sm, oy, xy, g = cut(d, Y0, X0, Y1 - Y0, X1 - X0); t = lambda q: torch.from_numpy(q).permute(2, 0, 1)[None]
                 ay = oy + net(t(f), t(sm))[0].permute(1, 2, 0).numpy(); s = (slice(y0 - Y0 + m, y0 - Y0 + ch - m), slice(x0 - X0 + m, x0 - X0 + cw - m)); v = d['valid'][y0 + m:y0 + ch - m, x0 + m:x0 + cw - m] if d['valid'] is not None else np.ones((ch - 2 * m, cw - 2 * m), bool)
@@ -156,15 +164,18 @@ net = net.to(memory_format=torch.channels_last); avg = copy.deepcopy(net); one =
 t0 = time.time(); run = 0
 for it in range(1, a.it + 1):
     F, SM, O, X, G, W8, CM, TC = Q.get()
-    with torch.autocast('cpu', torch.bfloat16): r = net(F.contiguous(memory_format=torch.channels_last), one)
+    with torch.autocast('cpu', torch.bfloat16, enabled=AMP): r = net(F.contiguous(memory_format=torch.channels_last), one)
     r = r.float() * SM; mse = ((O + r - G) ** 2 * W8)[mg].mean()
     if a.teach:
         sel = torch.tensor(TC)
         if sel.any():
-            with torch.no_grad(), torch.autocast('cpu', torch.bfloat16): t = TNET(F[sel].contiguous(memory_format=torch.channels_last), one)
+            with torch.no_grad(), torch.autocast('cpu', torch.bfloat16, enabled=AMP): t = TNET(F[sel].contiguous(memory_format=torch.channels_last), one)
             mse = mse + TW * ((r[sel] - TS * t.float() * SM[sel]) ** 2 * W8[sel])[mg].mean() * float(sel.float().mean())
     # 유지율 제어가 있을 때만 MSE 를 화소당 세 채널 합(x3)으로 써서 단위를 맞춘다. 카메라 묶음마다 따로 모아, 한 카메라의 이득이 다른 카메라의 손실을 가리지 않게 한다
     loss = mse if a.keepw <= 0 else mse * 3 + sum(keep_pen(O + r, G, X, SM, torch.tensor([c == k for c in CM]), W8, k) for k in CK if k in CM)
+    if a.lf > 0 and any(c in a.lfc for c in CM if c):
+        q = (r / SM)[torch.tensor([bool(c) and c in a.lfc for c in CM])][mg]; pool = torch.nn.functional.avg_pool2d
+        loss = loss + a.lf * prof[0][0] ** 2 * ((pool(q[:, :1], 32, 16) ** 2).mean() + 2 * (pool(q[:, 1:], 64, 16) ** 2).mean()) * (len(q) / a.bs)
     opt.zero_grad(); loss.backward()
     if a.clip > 0: torch.nn.utils.clip_grad_norm_(net.parameters(), a.clip)
     opt.step(); sched.step(); run = 0.98 * run + 0.02 * loss.item(); e = min(a.ema, it / (it + 10))
