@@ -65,9 +65,12 @@ std::unique_ptr<Backend> make_metal_backend(void* mtlCommandQueue, std::string& 
 // roi: nullptr이면 전체 프레임, 아니면 {x1,y1,x2,y2} (이미지 좌표, 최소 128x128). curveOut: 밝기(루마 0..1, 8점)별 노이즈 배율(중앙값=1)
 // usedBlocks: 프로파일에 쓰인 128x128 블록 좌상단 (x,y) 쌍들.
 // neighbors: 이웃 프레임(같은 크기, 호스트 메모리)을 주면 프레임 간 차이로 노이즈를 측정한다(질감/구조에 오염되지 않음. 권장).
-struct ProfileInfo { bool temporal = false; int blocks = 0; float spatialTotal = 0, temporalTotal = 0; float curveC[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; };   // curveC: 색차 노이즈의 밝기 곡선 (0 = 없음)
+struct ProfileInfo { bool temporal = false, tripod = false; float moved = -1, still = 0; int blocks = 0; float spatialTotal = 0, temporalTotal = 0; float curveC[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }; };   // curveC: 색차 노이즈의 밝기 곡선 (0 = 없음), tripod, moved, still: tripod_cpu 의 결과
 bool analyze_cpu(const ImgRef& hostImg, int gammaMode, float sigmaOut[3][kBands], float curveOut[8], std::string& err, const int* roi = nullptr, std::vector<int>* usedBlocks = nullptr,
                  const ImgRef* neighbors = nullptr, int nNeighbors = 0, ProfileInfo* info = nullptr);
+// 고정 촬영인지: 무늬가 있는 블록 대부분이 이웃 프레임(가까운 순, 최대 4장)에서 거의 0 화소 이동했는가. 판단할 무늬가 모자라거나 같은 프레임의 복사본이면 false.
+// moved: 이동량의 중앙값(px, -1 = 판단 못 함), still: 멈춘 블록의 비율, drift: 첫 이웃까지의 이동 (x, y). 이웃 프레임이 일부 영역만 담고 있으면 그 영역만 본다
+bool tripod_cpu(const ImgRef& hostImg, int gammaMode, const ImgRef* neighbors, int nNeighbors, float* moved = nullptr, float* still = nullptr, float* drift = nullptr);
 // 노이즈가 가장 많은 지점: 질감이 섞이지 않은 영역 중 루마 + 색차 노이즈 총량(sigma)이 가장 큰 곳 (이미지 좌표). nb: 이웃 프레임 1장(같은 크기)을 주면 질감이 아닌지 확인한다.
 struct NoiseSpot { int x1 = 0, y1 = 0, x2 = 0, y2 = 0; float sigma = 0; bool clean = false, temporal = false; };   // clean: 질감이 섞이지 않은 영역, temporal: 이웃 프레임과의 차이로 잰 값
 // floor > 0 (nb 필요): 질감이 섞이지 않고 이 값보다 큰 지점만 찾는다. 없으면 false 이고, out.temporal 은 이웃 프레임으로 확인을 마쳤는지(복제 프레임이 아닌지)를 알려 준다.

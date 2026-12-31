@@ -43,7 +43,7 @@ struct App {
   Tex texFrame, texHeat, texPrev, texPan[3]; int dsFactor = 1;
   bool showPanels = true; int panelSrc = 0; float panelGain = 100.f;   // Y / Cr / Cb 노이즈 패널 (Neat Video 프로파일 창의 Enhanced 패널처럼): 대상 0 입력 / 1 디노이즈, 대비(%)
   std::vector<float> nmap; int ncw = 0, nch = 0; float nvmax = 0, frameSigma = 0;
-  float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }, curveC[8] = {}; bool hasProfile = false, profTemporal = false; std::vector<int> used; std::string msg;
+  float sigma[3][kBands] = {}; float curve[8] = { 1, 1, 1, 1, 1, 1, 1, 1 }, curveC[8] = {}; bool hasProfile = false, profTemporal = false, locked = false; std::vector<int> used; std::string msg;
   float zoom = 1.f, panX = 0, panY = 0; bool fitted = false; int tool = 0, viewMode = 2; bool showMap = true, showSamples = true; float mapAlpha = 0.55f, split = 0.5f;
   bool canScan = false, scanning = false; int scanId = 0, scanDone = 0, scanTotal = 0; double scanPoll = 0; int spot[4] = { 0, 0, 0, 0 }; bool hasSpot = false;   // Auto Profile: 플러그인에 요청한 클립 훑기와 찾은 지점
   int roi[4] = { 0, 0, 0, 0 }; bool hasRoi = false; int prev[4] = { 0, 0, 0, 0 };
@@ -58,7 +58,7 @@ static KV to_kv(const App& a, bool withResult) {
   set("gamma", a.ui.gamma); set("quality", a.ui.quality); set("motion", a.ui.motion); set("temporal", a.ui.temporal); set("dust", a.ui.dust); set("ai", a.ui.ai); set("aiAmt", a.ui.aiAmt);
   set("noiseLevel", a.ui.noiseLevel); set("lumaNR", a.ui.lumaNR); set("chromaNR", a.ui.chromaNR); set("detail", a.ui.detail); set("sharpen", a.ui.sharpen); set("blend", a.ui.blend);
   set("coarse", a.ui.coarse); set("genericNoise", a.ui.genericNoise); set("flicker", a.ui.flicker); set("repeat", a.ui.repeat);
-  kv["hasProfile"] = a.hasProfile ? "1" : "0"; kv["profTemporal"] = (a.hasProfile && a.profTemporal) ? "1" : "0";
+  kv["hasProfile"] = a.hasProfile ? "1" : "0"; kv["profTemporal"] = (a.hasProfile && a.profTemporal) ? "1" : "0"; kv["locked"] = (a.hasProfile && a.locked) ? "1" : "0";
   if (a.hasProfile) { kv["sigma"] = floats_to_str(&a.sigma[0][0], 15); kv["curve"] = floats_to_str(a.curve, 8); if (a.curveC[0] > 0.f) kv["curveC"] = floats_to_str(a.curveC, 8); }
   if (withResult) kv["applied"] = "1";
   return kv;
@@ -68,7 +68,7 @@ static void from_kv(App& a, const KV& kv) {
   a.ui.lumaNR = (float)kv_d(kv, "lumaNR", 0); a.ui.chromaNR = (float)kv_d(kv, "chromaNR", 0); a.ui.detail = (float)kv_d(kv, "detail", 50); a.ui.noiseLevel = (float)kv_d(kv, "noiseLevel", 0); a.ui.sharpen = (float)kv_d(kv, "sharpen", 0);
   a.ui.blend = (float)kv_d(kv, "blend", 0); a.ui.coarse = (float)kv_d(kv, "coarse", 60); a.ui.genericNoise = (float)kv_d(kv, "genericNoise", 2); a.ui.flicker = (float)kv_d(kv, "flicker", 0); a.ui.repeat = (float)kv_d(kv, "repeat", 0);
   std::vector<float> sg = kv_floats(kv, "sigma"), cv = kv_floats(kv, "curve"), cvC = kv_floats(kv, "curveC");
-  if (kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15) { a.hasProfile = true; a.profTemporal = kv_d(kv, "profTemporal", 0) > 0.5; for (int i = 0; i < 15; ++i) (&a.sigma[0][0])[i] = sg[i]; if (cv.size() == 8) for (int i = 0; i < 8; ++i) a.curve[i] = cv[i]; if (cvC.size() == 8) for (int i = 0; i < 8; ++i) a.curveC[i] = cvC[i]; }
+  if (kv_d(kv, "hasProfile", 0) > 0.5 && sg.size() == 15) { a.hasProfile = true; a.profTemporal = kv_d(kv, "profTemporal", 0) > 0.5; a.locked = kv_d(kv, "locked", 0) > 0.5; for (int i = 0; i < 15; ++i) (&a.sigma[0][0])[i] = sg[i]; if (cv.size() == 8) for (int i = 0; i < 8; ++i) a.curve[i] = cv[i]; if (cvC.size() == 8) for (int i = 0; i < 8; ++i) a.curveC[i] = cvC[i]; }
 }
 
 static void request_preview_locked(App& a) {   // a.m 을 잡은 상태에서 부른다
@@ -123,7 +123,7 @@ static bool load_frames(const std::string& dir, Frames& a, std::string& err) {
     else if (!read_rimg(dir + "/n_" + std::to_string(k) + ".rimg", f.w, f.h, f.rgba, err)) continue;
     if (k < 0) ++before;
     if (k > 0) ++after; a.crops.push_back(std::move(f)); }
-  a.maxT = std::min(kMaxR, std::min(before, after)); return true;
+  a.maxT = std::min(kMaxR, std::max(before, after)); return true;   // 클립의 처음과 끝에서는 한쪽 프레임만 있다 (렌더도 같다)
 }
 static void take_frames(App& a, Frames& f) {
   a.center = std::move(f.center); a.crops = std::move(f.crops); a.ci = f.ci; a.cropX = f.cropX; a.cropY = f.cropY; a.maxT = f.maxT; a.canScan = f.canScan; a.ui.temporal = std::min(a.ui.temporal, a.maxT);
@@ -136,15 +136,16 @@ static void upload_frame(App& a) {
   noise_map(a.center, a.ui.gamma, 32, a.nmap, a.ncw, a.nch); { std::vector<uint8_t> hm; a.nvmax = heatmap(a.nmap, a.ncw, a.nch, 0.f, 255, hm); upload(a.texHeat, hm.data(), a.ncw, a.nch, true);
     std::vector<float> t; for (float v : a.nmap) if (v > 0) t.push_back(v); if (!t.empty()) { std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end()); a.frameSigma = t[t.size() / 2]; } }
 }
-static void set_auto_tune(App& a, bool hasNeighbours) {   // 분석값에 맞춰 설정 자동 조정
-  AutoTune at = auto_tune(a.sigma, hasNeighbours); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT); a.ui.ai = at.ai && a.ui.temporal > 0;
+static void set_auto_tune(App& a, bool hasNeighbours, bool tripod) {   // 분석값에 맞춰 설정 자동 조정 (고정 촬영이면 앞뒤 프레임을 더 쓴다)
+  a.locked = tripod;
+  AutoTune at = auto_tune(a.sigma, hasNeighbours, AutoTuneCoef(), tripod); a.ui.lumaNR = (float)at.lumaNR; a.ui.chromaNR = (float)at.chromaNR; a.ui.detail = (float)at.detail; a.ui.temporal = std::min(at.temporal, a.maxT); a.ui.ai = at.ai && a.ui.temporal > 0;
 }
 static void run_profile(App& a, bool useRoi) {
   ImgRef img{ a.center.rgba.data(), a.center.w * 16, 0, 0, a.center.w, a.center.h }; std::string err; std::vector<int> used; float sg[3][kBands], cv[8];
   if (useRoi && (!a.hasRoi || a.roi[2] - a.roi[0] < 128 || a.roi[3] - a.roi[1] < 128)) { a.msg = "Select an area of at least 128x128 with the 'Analysis area' tool first."; return; }
   // 이웃 프레임은 미리보기 크롭 영역만 있으므로, 시간 프로파일은 그 영역 안에서 한다 (선택 영역은 크롭과 겹치는 부분)
   const int cw = a.crops[0].w, ch = a.crops[0].h; int crop[4] = { a.cropX, a.cropY, a.cropX + cw, a.cropY + ch }, r[4];
-  std::vector<ImgRef> nbs; for (int k = 0; k < (int)a.crops.size(); ++k) if (k != a.ci) nbs.push_back(ImgRef{ a.crops[k].rgba.data(), cw * 16, a.cropX, a.cropY, a.cropX + cw, a.cropY + ch });
+  std::vector<ImgRef> nbs; for (int d = 1; d < (int)a.crops.size(); ++d) for (int k : { a.ci - d, a.ci + d }) if (k >= 0 && k < (int)a.crops.size()) nbs.push_back(ImgRef{ a.crops[k].rgba.data(), cw * 16, a.cropX, a.cropY, a.cropX + cw, a.cropY + ch });   // 가까운 프레임부터 (분석은 앞의 4장만 쓴다)
   const int* roi = useRoi ? a.roi : nullptr;
   if (!nbs.empty()) { if (useRoi) { r[0] = std::max(a.roi[0], crop[0]); r[1] = std::max(a.roi[1], crop[1]); r[2] = std::min(a.roi[2], crop[2]); r[3] = std::min(a.roi[3], crop[3]); } else std::memcpy(r, crop, sizeof r);
     if (r[2] - r[0] >= 128 && r[3] - r[1] >= 128) roi = r; else nbs.clear(); }
@@ -152,8 +153,8 @@ static void run_profile(App& a, bool useRoi) {
   bool ok = analyze_cpu(img, a.ui.gamma, sg, cv, err, roi, &used, nbs.empty() ? nullptr : nbs.data(), (int)nbs.size(), &info);
   if (!ok) { a.msg = "Auto Profile failed: " + err; return; }
   std::memcpy(a.sigma, sg, sizeof(sg)); std::memcpy(a.curve, cv, sizeof(cv)); std::memcpy(a.curveC, info.curveC, sizeof(a.curveC)); a.hasProfile = true; a.profTemporal = info.temporal; a.used = used;
-  a.hasSpot = false; set_auto_tune(a, !nbs.empty());
-  a.msg = std::string(info.temporal ? "Profile measured from frame differences (texture-safe), " : "Single-frame profile (no neighbouring frames), ") + std::to_string(used.size() / 2) + " blocks.";
+  a.hasSpot = false; set_auto_tune(a, !nbs.empty(), info.tripod);
+  a.msg = std::string(info.temporal ? "Profile measured from frame differences (texture-safe), " : "Single-frame profile (no neighbouring frames), ") + std::to_string(used.size() / 2) + " blocks." + (a.locked ? " Locked camera: more temporal frames." : "");
   request_preview(a);
 }
 
@@ -178,14 +179,14 @@ static void poll_scan(App& a, double now) {
   { std::lock_guard<std::mutex> g(a.m);
     take_frames(a, f); std::copy(sg.begin(), sg.end(), &a.sigma[0][0]); std::copy(cv.begin(), cv.end(), a.curve); std::copy(cvC.begin(), cvC.end(), a.curveC); a.hasProfile = true; a.profTemporal = kv["profTemporal"] == "1";
     a.used.clear(); for (float v : kv_floats(kv, "used")) a.used.push_back((int)v);
-    for (int k = 0; k < 4; ++k) a.spot[k] = (int)sp[k]; a.hasSpot = true; a.hasRoi = false; set_auto_tune(a, kv["neighbours"] == "1");
+    for (int k = 0; k < 4; ++k) a.spot[k] = (int)sp[k]; a.hasSpot = true; a.hasRoi = false; set_auto_tune(a, kv["neighbours"] == "1", kv["tripod"] == "1");
     const int pw = std::min(512, a.crops[0].w - 2), ph = std::min(512, a.crops[0].h - 2); a.prev[0] = (a.spot[0] + a.spot[2] - pw) / 2; a.prev[1] = (a.spot[1] + a.spot[3] - ph) / 2; a.prev[2] = a.prev[0] + pw; a.prev[3] = a.prev[1] + ph; clamp_preview(a);
     a.resReady = false; a.resW = 0; a.panW = 0; request_preview_locked(a); }
   if (a.texPrev.id) { glDeleteTextures(1, &a.texPrev.id); a.texPrev.id = 0; }   // 이전 프레임의 미리보기를 새 프레임 위에 그리지 않는다
   upload_frame(a); a.fitted = false;
   { char b[320]; const long off = (long)kv_d(kv, "offset", 0); char pos[48] = "the playhead frame"; if (off) std::snprintf(pos, sizeof pos, "%+ld from the playhead", off);
     std::snprintf(b, sizeof b, "Noisiest spot: %s (%s), at (%d, %d). %s frames scanned. %s", kv.count("frames") ? ("frame " + kv["frame"] + " of " + kv["frames"]).c_str() : "near the current frame", pos, (a.spot[0] + a.spot[2]) / 2, (a.spot[1] + a.spot[3]) / 2, kv["scanned"].c_str(),
-      a.profTemporal ? "Measured from frame differences (texture-safe)." : "Single-frame measurement."); a.msg = b; }
+      a.profTemporal ? "Measured from frame differences (texture-safe)." : "Single-frame measurement."); a.msg = b; if (a.locked) a.msg += " Locked camera: more temporal frames."; }
 }
 
 int main(int argc, char** argv) {
