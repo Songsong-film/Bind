@@ -69,7 +69,7 @@ bool render_preview(const KV& st, const std::vector<FrameF>& crops, int ci, int 
   RenderJob J; params_from_settings(st, J.P);
   const int cw = crops[0].w, chh = crops[0].h;
   J.nFrames = std::min((int)crops.size(), kMaxFrames); J.centerIdx = ci;
-  int R = std::min(J.P.radius, std::min(ci, (int)crops.size() - 1 - ci));        // 사용 가능한 프레임 수에 맞춰 반경 제한
+  int R = std::min(J.P.radius, std::max(ci, (int)crops.size() - 1 - ci));        // 사용 가능한 프레임 수에 맞춰 반경 제한
   for (int i = 0; i < J.nFrames; ++i) { bool use = std::abs(i - ci) <= R;
     J.frames[i] = use ? ImgRef{ (void*)crops[i].rgba.data(), cw * 16, cropX, cropY, cropX + cw, cropY + chh } : ImgRef{}; }
   if (R < J.P.radius) J.P.radius = R;

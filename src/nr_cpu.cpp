@@ -98,6 +98,7 @@ void block_band_sigmas(std::vector<float> cur[3], float sg[3][kBands], int nc = 
 // 모든 셀을 모아 하위 백분위를 쓰면 평탄한 셀(순수 노이즈)이 대표가 된다. 백분위의 치우침은 같은 스펙트럼의 합성 노이즈로 보정한다.
 const int kCell[kBands] = { 8, 8, 16, 16, 32 };
 const float kPct = 0.2f;
+constexpr float kStillCam = 0.35f, kStillPx = 0.6f, kStillShare = 0.6f;   // tripod_cpu: 카메라 이동량의 상한(px), 멈춘 블록으로 보는 이동량(px), 멈춘 블록의 비율 하한. 실측(영상 8개): 삼각대 0.10~0.17 px / 0.86~0.90, 그 밖의 촬영 0.72 px 이상 / 0.10 이하, 멈추기 직전의 틸트 0.47 px / 0.75
 constexpr float kTemporalSigmaBiasY = 1.15f, kTemporalSigmaBiasC = 1.5f;   // 시간 추정 프로파일 보정 배율: 루마 / 색차 (analyze_cpu 끝부분 설명 참고)
 void block_cells(std::vector<float> cur[3], std::vector<float> cells[3][kBands]) {
   const int B = kB; std::vector<float> tmp(B * B), nxt(B * B);
@@ -247,6 +248,45 @@ float robust_total(const std::vector<float> (&cl)[3][kBands]) { float t = 0; for
 float robust_total_c(const std::vector<float> (&cl)[3][kBands]) { float t = 0; for (int c = 1; c < 3; ++c) for (int b = 0; b < kBands; ++b) { float v = pct_of(cl[c][b], kPct); t += v * v; } return std::sqrt(t); }
 }  // namespace
 
+// 블록(128 px)마다 1/4 해상도 루마에서 최소제곱으로 이동량을 소수점까지 구한다. 이동량의 표준 오차가 0.2 px 보다 큰 블록(무늬가 없는 곳)은 뺀다. 이웃 프레임마다 이동량의
+// 중앙값(카메라의 움직임)과 멈춘 블록의 비율(피사체의 움직임)을 구한다.
+bool tripod_cpu(const ImgRef& s, int mode, const ImgRef* nbs, int nNb, float* moved, float* still, float* drift) {
+  if (moved) *moved = -1.f;
+  if (drift) drift[0] = drift[1] = 0.f;
+  if (still) *still = 0.f;
+  const int D = kB / 4, G = D + 4, nU = std::min(nNb, 4); if (!nbs || nU < 1) return false;
+  int x1 = s.x1, y1 = s.y1, x2 = s.x2, y2 = s.y2; for (int k = 0; k < nU; ++k) { x1 = std::max(x1, nbs[k].x1); y1 = std::max(y1, nbs[k].y1); x2 = std::min(x2, nbs[k].x2); y2 = std::min(y2, nbs[k].y2); }
+  const int nx = std::min((x2 - x1) / kB, 16), ny = std::min((y2 - y1) / kB, 16); if (nx < 1 || ny < 1) return false;
+  auto pos = [](int lo, int hi, int k, int n) { return lo + (n > 1 ? (int)((long long)k * (hi - lo - kB) / (n - 1)) : 0); };
+  struct Mv { float x = 0, y = 0, tex = 0, diff = 0; bool ok = false, far = false; }; std::vector<Mv> mv((size_t)nx * ny * nU);
+  parallel_for(nx * ny * nU, [&](int id) {
+    const int b = id % (nx * ny), X = pos(x1, x2, b % nx, nx) - 8, Y = pos(y1, y2, b / nx, ny) - 8;
+    std::vector<float> a, c, t; luma_quarter(s, mode, X, Y, G, G, a); luma_quarter(nbs[id / (nx * ny)], mode, X, Y, G, G, c);
+    for (auto* q : { &a, &c }) for (int st : { 1, G }) { t = *q; for (int k = st; k < G * G - st; ++k) (*q)[k] = 0.25f * t[k - st] + 0.5f * t[k] + 0.25f * t[k + st]; }
+    const int n = D * D; double me = 0, xx = 0, xy = 0, yy = 0, xe = 0, ye = 0, ee = 0;
+    for (int j = 2; j < G - 2; ++j) for (int i = 2; i < G - 2; ++i) me += c[j * G + i] - a[j * G + i];
+    me /= n;   // 밝기 차(플리커)
+    for (int j = 2; j < G - 2; ++j) for (int i = 2; i < G - 2; ++i) {
+      const int k = j * G + i; const double gx = 0.25 * (a[k + 1] - a[k - 1] + c[k + 1] - c[k - 1]), gy = 0.25 * (a[k + G] - a[k - G] + c[k + G] - c[k - G]), e = c[k] - a[k] - me;
+      xx += gx * gx; xy += gx * gy; yy += gy * gy; xe += gx * e; ye += gy * e; ee += e * e; }
+    const double det = xx * yy - xy * xy, lam = 0.5 * (xx + yy) - std::sqrt(0.25 * (xx - yy) * (xx - yy) + xy * xy); if (!(det > 0) || !(lam > 0)) return;
+    const double u = -(yy * xe - xy * ye) / det, v = -(xx * ye - xy * xe) / det, res = std::max(0.0, ee + u * xe + v * ye) / n;
+    mv[id] = Mv{ (float)(4 * u), (float)(4 * v), (float)(lam / n), (float)(ee / n), std::sqrt(res / lam) < 0.05, std::hypot(u, v) > 0.5 };
+  });
+  // 카메라의 움직임 = 가로, 세로 이동량 각각의 중앙값 (부호가 있어 블록마다의 측정 노이즈가 상쇄된다). 멈춘 블록 = 이동량의 크기가 kStillPx 미만
+  // 크게 움직인 블록은 잔차가 커서 오차로는 걸러진다. 무늬가 노이즈보다 확실히 강하면(기울기 에너지 > 조용한 블록의 프레임 차이 에너지. 노이즈만 있으면 약 0.1 배) 움직인 블록으로 센다
+  std::vector<float> med, st, df; bool copy = true; for (const Mv& m : mv) df.push_back(m.diff);
+  const float quiet = pct_of(df, 0.2f); for (Mv& m : mv) m.ok = m.ok || (m.far && m.tex > quiet);
+  for (int k = 0; k < nU; ++k) {
+    std::vector<float> vx, vy; int n = 0; for (int b = 0; b < nx * ny; ++b) { const Mv& m = mv[(size_t)k * nx * ny + b]; if (!m.ok) continue; vx.push_back(m.x); vy.push_back(m.y); n += std::hypot(m.x, m.y) < kStillPx; copy = copy && m.x == 0.f && m.y == 0.f; }
+    if ((int)vx.size() < std::max(4, nx * ny / 20)) return false;
+    st.push_back((float)n / vx.size()); const float cx = pct_of(vx, 0.5f), cy = pct_of(vy, 0.5f); med.push_back(std::hypot(cx, cy)); if (k == 0 && drift) { drift[0] = cx; drift[1] = cy; } }
+  if (copy) return false;                                      // 같은 프레임의 복사본
+  const float m = pct_of(med, 0.5f), q = pct_of(st, 0.49f);
+  if (moved) *moved = m;
+  if (still) *still = q;
+  return m < kStillCam && q >= kStillShare;
+}
 bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut[8], std::string& err, const int* roi, std::vector<int>* usedBlocks,
                  const ImgRef* nbs, int nNb, ProfileInfo* info) {
   const int B = kB;
@@ -288,6 +328,7 @@ bool analyze_cpu(const ImgRef& s, int mode, float out[3][kBands], float curveOut
   float spatialTot = 0; for (int b = 0; b < kBands; ++b) spatialTot += out[0][b] * out[0][b]; spatialTot = std::sqrt(spatialTot);
   if (info) { info->blocks = (int)flat.size(); info->spatialTotal = spatialTot; }
   if (!nbs || nNb <= 0) return true;
+  if (info) info->tripod = tripod_cpu(s, mode, nbs, nNb, &info->moved, &info->still);
 
   // ---- 2) 시간 추정: 이웃 프레임과의 차이. 정지한(또는 정렬된) 장면 내용은 상쇄되고 노이즈만 남으므로 질감·주름에 오염되지 않는다.
   //  블록마다 이웃 프레임에서 정수 오프셋 정렬(1/4 해상도 SAD -> 풀해상도 SSD), 차이/sqrt(2) 의 대역별 sigma.
@@ -394,7 +435,7 @@ bool analyze_spot_cpu(const ImgRef& s, int mode, const NoiseSpot& spot, float ou
     for (int k = 0; k < 8; ++k) cv[k] = std::min(3.f, std::max(0.05f, cv[k]));
   };
   anchor(curveOut, tot(whole, 0, 1), tot(out, 0, 1)); anchor(wi.curveC, tot(whole, 1, 3), tot(out, 1, 3)); std::copy(wi.curveC, wi.curveC + 8, si.curveC);
-  if (info) *info = si;
+  if (info) { *info = si; info->tripod = wi.tripod; info->moved = wi.moved; info->still = wi.still; }
   return true;
 }
 }  // namespace nr
