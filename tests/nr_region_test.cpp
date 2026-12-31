@@ -2,7 +2,7 @@
 //  1) 단계마다 출력에 필요한 범위만 계산한 결과(기본)와 타일 전체를 계산한 결과(RenderJob::fullTile)가 비트까지 같아야 한다.
 //     작업 버퍼는 매번 NaN 으로 채워 두므로, 계산하지 않은 곳을 읽으면 결과가 NaN 이 되거나 달라진다. 커널이 읽는 범위를 넓히면 run_pipeline 의 여유(mTmp 등)도 함께 넓혀야 한다.
 //     그림은 두 가지: 가장자리에 가까운 창(여유가 그림 끝에서 잘리는 경우)과 큰 그림 한가운데의 작은 창(여유가 사방으로 잘리지 않는 경우)
-//  2) HASH 줄: 결과의 해시. AVX2 구현(nr_cpu_rows.h)은 공용 커널과 비트까지 같으므로 BIND_NO_AVX2=1 로 실행한 것과 같아야 한다 (CI 가 두 출력을 비교한다)
+//  2) HASH 줄: 결과의 해시. AVX2 구현(nr_cpu_rows.h, nr_cpu_dense.h)은 공용 커널과 비트까지 같으므로 BIND_NO_AVX2=1 로 실행한 것과 같아야 한다 (CI 가 두 출력을 비교한다)
 //  사용: nr_region_test   (실패하면 종료 코드 1)
 #include "../src/nr_api.h"
 #include "../src/nr_settings.h"
