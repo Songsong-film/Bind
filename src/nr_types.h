@@ -51,6 +51,8 @@ struct Params {
   // 세밀한 모션(k_dense): 프레임마다 먼저 한 장씩 노이즈를 줄이고, 그 위에서 4x4 화소마다 움직임을 찾아 움직이는 곳의 시간 필터에 쓴다. 섞는 값은 원본 프레임
   int fineMotion, dvIter, dvBands;   // 사용(0/1), 벡터를 다듬는 횟수, 먼저 줄이는 노이즈의 대역 수
   float dvT, dvF, dvLam, dvLs, dvZero, dvAmt;   // 가중치 폭과 허용 불일치(노이즈 분산 단위), 이웃 벡터 쪽으로 당기는 세기(후보 비교 / 최소제곱), 0 이 아닌 벡터의 비용, 먼저 줄이는 노이즈 비율
+  // 영역 일치 검사(k_dense 2..5): 세밀한 모션의 벡터를 따라 36x36 px 영역의 완만한 성분이 맞는지 본다. 탐색 범위보다 빠른 피사체의 무늬(옷의 로고)가 지워지지 않게 한다
+  float mmOfs, mmW, mmTol, mmCap;   // 허용하는 불일치(순수 노이즈 = 1), 가중치가 줄어드는 폭 (<= 0: 끔), 불일치로 보지 않는 어긋남(px), 칸 하나의 상한
   float tcD0, tcW, tcMv;         // 시간 필터의 색차 검사: 채널별 3x3 패치 거리의 허용값(순수 노이즈 = 2)과 가중치가 줄어드는 폭 (tcW <= 0 = 끔), 움직임으로 보는 최소 오프셋(px)
   float ncT, ncW;                // 공간 NLM 의 색차 검사: 허용하는 색 차이(남은 노이즈 분산 배수), 가중치 날카로움 (0 = 끔)
   float tFarR;                   // 먼 프레임 저주파 검사 배율 (1/4 해상도 3x3 거리 <= tFarR x 가장 가까운 프레임의 거리). 음수 = 가까운 프레임 정지 조건도 요구
@@ -79,6 +81,7 @@ struct NoiseCalib {
   float tQ, tgQ;                 // 위 두 거리(원본 패치/가이드 패치)의 25% 분위수 (순수 노이즈). 실제 프레임 간 거리의 25% 분위수와 비교해 노이즈 모델의 어긋남을 잰다
   float tgD0, tgSD;              // 시간 필터 가이드 패치(3x3, 한 번 흐린 루마) 거리의 평균/표준편차 (순수 노이즈)
   float twD0, twSD;              // 시간 필터 넓은 영역 검사(nr_distWide, 가이드 평면) 거리의 평균/표준편차 (순수 노이즈)
+  float mmD0;                    // 영역 일치 검사: 4x4 평균 루마의 프레임 차이를 3x3 칸으로 흐린 값의 제곱 평균 (순수 노이즈)
   float dctS[3][36];             // 8x8 DCT 계수별 노이즈 표준편차 (채널별, (u,v)=(v,u) 대칭 36개: NR_DCT_TRI). 프로파일 스펙트럼으로 합성한 노이즈에서 잰다
 };
 NoiseCalib calibrate_noise(const Params& P);   // nr_pipeline.cpp (결과는 프로파일별로 캐시)
@@ -131,7 +134,7 @@ inline int halo_for(const Params& P) {
   int h = P.view >= 4 && P.view < 8 ? NR_NVR : 0;   // 채널 노이즈 보기: 국소 평균 창
   if (P.radius > 0) { h += P.searchR + 2 + 1 + (P.tGuide ? 2 : 0) + (P.tGuide && P.twW > 0.f ? 5 : 0);   // 넓은 영역 검사(nr_distWide)는 화소에서 6px 까지 읽는다
     if (P.motionRange > 0) h += 4 * mv_radius_coarse(P) * mv_dt_cap(P) + 3 + 2; }
-  if (P.fineMotion && P.radius > 0 && P.motionRange > 0) h += 2 * ((1 << P.dvBands) - 1) + (1 << (P.dvBands - 1)) + 24;   // 한 장씩 노이즈 줄이기(웨이블릿) + 세밀한 모션의 창과 전파
+  if (P.fineMotion && P.radius > 0 && P.motionRange > 0) h += 2 * ((1 << P.dvBands) - 1) + (1 << (P.dvBands - 1)) + 24 + (P.mmW > 0.f ? NR_DVC * (NR_MMR + 2) : 0);   // 한 장씩 노이즈 줄이기(웨이블릿) + 세밀한 모션의 창과 전파
   if (P.nlm > 0 && P.spatial) h += P.nlm + 2;
   if (P.spatial || P.sharpen) { int L = P.spatial ? kBands : 3, rad = P.spatialHigh ? 2 : 1; h += 2 * ((1 << L) - 1) + rad * (1 << (L - 1)) + 4; }
   if (P.spatial && P.wien2 > 0.f) h += (1 << (kBands - 1)) + 2;   // 2단계: 오라클 계수의 이웃 창 (가장 거친 레벨 간격)

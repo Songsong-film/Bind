@@ -159,6 +159,13 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define F_DVT F_T0        /* k_temporal: weight = 1 / (1 + mismatch / F_DVT)^2, mismatch in noise variances */
 #define F_DVF (F_T0 + 1)  /* k_temporal: mismatch taken for what is left of the noise */
 #define NR_DVC 4          /* cell size (px) */
+/* region match (k_dense, I_FIRST = 2..5) */
+#define I_MM I_COLS       /* k_temporal: weight of each neighbour per cell, n * cells, 0 = off */
+#define NR_MMR 4          /* region radius (cells) */
+#define F_MMTOL F_T0      /* tolerated misalignment (px) */
+#define F_MMCAP (F_T0 + 1) /* largest mismatch one cell counts for (noise units) */
+#define F_MMOFS (F_T0 + 2) /* mismatch (1 = pure noise) up to which the frame keeps its full weight */
+#define F_MMINV F_AMT     /* 1 / weight falloff */
 #define NR_NLW 4          /* k_nlm: pixels filtered by one thread */
 #define F_FWG 183    /* k_statfin: exponent of the per-frame noise weight (relative noise power of the frame vs the centre)^-F_FWG; 0 = equal weights */
 /* k_finish, noise view (I_VIEW 4..7 = Y / Cr / Cb / Y|Cr|Cb panels): slots the earlier stages use for other things */

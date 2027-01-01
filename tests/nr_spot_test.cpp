@@ -51,6 +51,13 @@ int main() {
     float g[kBands]; white_band_gain(g); double gt = 0; for (float v : g) gt += v * v; const double truth = level(kPeak) * 1.6 * std::sqrt(gt), spotS = at(sg, cv, 0.165f), wholeS = at(w, cw, 0.165f), br = at(sg, cv, 0.75f), brW = at(w, cw, 0.75f);
     std::printf("profile: spot %.4f (true %.4f x1.15, whole-frame profile %.4f)  bright area %.4f (whole-frame profile %.4f)\n", spotS, truth, wholeS, br, brW);
     check(ok && info.temporal && spotS > truth * 1.0 && spotS < truth * 1.35, "noise level at the spot"); check(ok && br < brW * 1.05, "bright area is not over-estimated"); }
+  // 탐색 범위보다 빠른 피사체(왼쪽 아래 512x256)의 굵고 흐릿한 무늬: 맞춰 뺀 차이에도 그대로 남지만 노이즈가 아니다. 지점으로 고르지 않고, 그 자리를 분석해도 거친 대역이 부풀지 않아야 한다
+  { auto fast = [](int t, int seed) { F f = frame(t, seed); for (int y = 512; y < H; ++y) for (int x = 0; x < 512; ++x) { const float u = x - 90.f * t, v = y + 40.f * t; float q = 0; for (int i = 0; i < 12; ++i) { const float th = 0.5f + 1.7f * i, k = 6.2831853f / (26.f + 3.1f * i); q += 0.012f * std::sin(k * (std::cos(th) * u + std::sin(th) * v) + 2.3f * i); }
+        float* p = &f[((size_t)y * W + x) * 4]; for (int c = 0; c < 3; ++c) p[c] += 0.3f + q - scene(x, y, t); } return f; };
+    const F c = fast(kPeak, 1), p = fast(kPeak - 1, 3), q = fast(kPeak + 1, 2); const ImgRef nb[2] = { image(p), image(q) }; NoiseSpot s; const bool ok = find_noisiest_cpu(image(c), 0, nb, s);
+    NoiseSpot on = s; on.x1 = 128; on.y1 = 512; on.x2 = 384; on.y2 = 768; float sg[3][kBands], cv[8]; std::string e; ProfileInfo info; const bool an = analyze_spot_cpu(image(c), 0, on, sg, cv, e, nullptr, nb, 2, &info);
+    float g[kBands]; white_band_gain(g); double m = 0, tr = 0; for (int b = 2; b < kBands; ++b) { m += sg[0][b] * sg[0][b]; tr += (double)g[b] * g[b]; } m = std::sqrt(m); tr = level(kPeak) * std::sqrt(tr);
+    std::printf("fast subject: spot (%d,%d), coarse noise on the subject %.5f (true %.5f)\n", s.x1, s.y1, m, tr); check(ok && atSpot(s), "a fast moving subject is not taken for noise"); check(an && m < 1.6 * tr, "its pattern is not measured as coarse noise"); }
   // 고정 촬영: 노이즈와 움직이는 피사체(화면 왼쪽 일부)가 있어도 배경이 멈춰 있으면 true. 화면 전체가 프레임마다 1.5 px 이상 움직이거나, 움직이는 피사체가 화면 대부분이거나, 무늬가 없거나, 같은 프레임이면 false
   { auto shot = [](float dx, float amp, int seed, int mover = 0, float mx = 0) { F f((size_t)W * H * 4, 1.f); std::mt19937 g(seed); std::normal_distribution<float> n(0.f, 0.012f);
       for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) { const float q = x + (x < mover ? mx : dx), s = 0.35f + amp * std::sin(q * 0.05f + y * 0.02f) * std::sin(y * 0.06f - q * 0.013f); for (int c = 0; c < 3; ++c) f[((size_t)y * W + x) * 4 + c] = s + n(g); } return f; };
