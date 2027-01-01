@@ -169,6 +169,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool dbk = P.deblock && !nvOnly;                     // 압축 블록 디블로킹: 센터 프레임 격자 통계(띠별) + 격자 표
   const int dbNB = std::max((H + 15) / 16, (W + 31) / 32) + 1;
   const size_t dbFloats = dbk ? (size_t)2 * dbNB * NR_DBROW + NR_DBINFO : 0;
+  const size_t binFloats = nNb > 0 && P.tScMax > 0.f ? (size_t)((cols + 1) / 2 * 2) * ((rows + 1) / 2) : 0;   // k_stats 가 표본별 히스토그램 칸 번호를 잠시 두는 곳 (그림 크기로 정해진다, 최대 약 23만 값)
   const size_t statFloats = (size_t)nU * ((size_t)rows * NR_STATROW + NR_INFO_STRIDE) + dbFloats;
 
   // 작업 버퍼: 실패하면 캐시를 비우고 다시, 그래도 실패하면 타일을 작게 나눠 재시도 (8K 에서 VRAM 이 빠듯할 때 렌더 실패 대신 느려지게)
@@ -178,7 +179,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   TilePlan tp; void* arena = nullptr; size_t offStat = 0; int attempts = 0;
   for (int attempt = 0; attempt < 8 && !arena; ++attempt) {
     attempts = attempt + 1;
-    tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = tp.extPx * planes;
+    tp = plan_tiles(budget, planes, rw, rh, Hh); offStat = std::max(tp.extPx * planes, binFloats);   // 렌더 창이 아주 작으면 타일 평면이 칸 번호보다 작다
     aiFloats = useAI ? (size_t)kAiWeightCount + (size_t)2 * (kAiCh[0] + kAiCh[1] / 4 + kAiCh[2] / 16) * (tp.coreW + 2 * Hh + 36) * NR_AI_STRIP : 0;
     if (offStat + statFloats + aiFloats >= (size_t)0x7fffffff) { budget /= 2; continue; }   // 커널 오프셋은 32비트
     arena = be.alloc(offStat + statFloats + aiFloats);
@@ -208,6 +209,8 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; }
       a.f[F_LF] = P.localFlicker; a.f[F_SCMAX] = P.tScMax; a.f[F_FWDG] = 4.f * K.tgQ;
       a.i[I_STAT] = (int)(offStat + (size_t)f * rows * NR_STATROW); setImg(a, I_SRC_C, cen); setImg(a, I_SRC_F, fr[f]);
+      a.i[I_C] = 0;                                            // 표본별 히스토그램 칸 번호: 아직 비어 있는 타일 평면의 앞부분 (binFloats)
+      if (P.tScMax > 0.f) { const int run = NR_STATRUN(stride); a.i[I_FIRST] = 1; be.launch(K_STATS, (cols + run - 1) / run, (rows + 1) / 2, a, arena, cen.data, fr[f].data, arena); a.i[I_FIRST] = 0; }
       be.launch(K_STATS, 1, rows, a, arena, cen.data, fr[f].data, arena);
     }
     KArgs a = mk(); a.i[I_ROWS] = rows; a.i[I_COLS] = cols; a.i[I_STAT] = (int)offStat; a.i[I_INFO] = (int)offInfo;
@@ -543,16 +546,22 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       for (int r0 = ay0 - NR_AI_PAD; r0 + NR_AI_PAD < ay1; r0 += NR_AI_STRIP - 2 * NR_AI_PAD) {
         KArgs fa = base(0); fa.i[I_FIRST] = 1; fa.i[I_A] = accOff; fa.i[I_B] = resOff; fa.i[I_C] = oFr; fa.i[I_AIT] = oCL; fa.i[I_AIGN] = oG; fa.i[I_AINB] = oAN; fa.i[I_AIOUT] = buf[0][0]; fa.i[I_AISW] = sw; fa.i[I_AISH] = NR_AI_STRIP; fa.i[I_OX] = ax0; fa.i[I_OY] = r0;
         for (int c = 0; c < 3; ++c) fa.f[F_AIS0 + c] = P.sig0[c];
-        be.launch(K_AI, sw, NR_AI_STRIP, fa, arena, arena, arena, arena);
+        // 층마다 뒤 층이 읽는 행만 계산한다: 결과로 쓰는 행 [NR_AI_PAD, NR_AI_PAD + nOut) 에서 거꾸로 따라간다 (3x3 은 위아래 한 행, 단계를 오르내리면 행 번호가 반 또는 두 배)
+        const int nOut = std::min(NR_AI_STRIP - 2 * NR_AI_PAD, ay1 - (r0 + NR_AI_PAD)); int ya[kAiLayers + 1], yb[kAiLayers + 1], sa[3] = {}, sb[3] = {}; ya[kAiLayers] = NR_AI_PAD; yb[kAiLayers] = NR_AI_PAD + nOut;   // [l]: 층 l 의 입력, [l + 1]: 출력
+        for (int l = kAiLayers - 1, lv = 0; l >= 0; --l) { const int m = kAiLayer[l].mode, a1 = ya[l + 1], b1 = yb[l + 1];
+          if (m == 5) { sa[lv] = a1; sb[lv] = b1; ++lv; ya[l] = a1 / 2; yb[l] = (b1 + 1) / 2; }
+          else if (m == 4) { --lv; ya[l] = std::min(2 * a1, sa[lv]); yb[l] = std::max(2 * b1, sb[lv]); }   // 올라올 때 더하는 데도 쓰인다
+          else { ya[l] = std::max(0, a1 - 1); yb[l] = std::min(NR_AI_STRIP >> lv, b1 + 1); } }
+        { KArgs f1 = fa; f1.i[I_OY] = r0 + ya[0]; f1.i[I_AIOUT] += ya[0] * sw; be.launch(K_AI, sw, yb[0] - ya[0], f1, arena, arena, arena, arena); }
         int lv = 0, cur = 0, skip[3] = {};
         for (int l = 0; l < kAiLayers; ++l) {
           const AiLayer& L = kAiLayer[l]; KArgs cv = base(0); cv.i[I_FIRST] = L.mode; cv.i[I_AIW] = (int)offAiW + L.off; cv.i[I_AICIN] = L.cin; cv.i[I_AICOUT] = L.cout; cv.i[I_AIRELU] = L.relu; cv.i[I_AIIN] = buf[lv][cur];
           if (L.mode == 4) { skip[lv] = cur; ++lv; cur = 0; } else if (L.mode == 5) { --lv; cv.i[I_AISKIP] = buf[lv][skip[lv]]; cur = 1 - skip[lv]; } else cur = 1 - cur;
-          cv.i[I_AIOUT] = buf[lv][cur]; cv.i[I_AISW] = sw >> lv; cv.i[I_AISH] = NR_AI_STRIP >> lv;
-          be.launch(K_AI, sw >> lv, (NR_AI_STRIP >> lv) * ((L.cout + NR_AI_G - 1) / NR_AI_G), cv, arena, arena, arena, arena);
+          cv.i[I_AIOUT] = buf[lv][cur]; cv.i[I_AISW] = sw >> lv; cv.i[I_AISH] = NR_AI_STRIP >> lv; cv.i[I_AIY0] = ya[l + 1]; cv.i[I_AIYN] = yb[l + 1] - ya[l + 1];
+          be.launch(K_AI, sw >> lv, cv.i[I_AIYN] * ((L.cout + NR_AI_G - 1) / NR_AI_G), cv, arena, arena, arena, arena);
         }
-        KArgs fo = fa; fo.i[I_FIRST] = 3; fo.i[I_AIIN] = buf[0][cur]; fo.i[I_AIOUT] = oD; fo.f[F_AIAMT] = P.aiAmt;
-        be.launch(K_AI, std::min(sw, ew - ax0), NR_AI_STRIP, fo, arena, arena, arena, arena);
+        KArgs fo = fa; fo.i[I_FIRST] = 3; fo.i[I_AIIN] = buf[0][cur] + NR_AI_PAD * sw; fo.i[I_OY] = r0 + NR_AI_PAD; fo.i[I_AIOUT] = oD; fo.f[F_AIAMT] = P.aiAmt;
+        be.launch(K_AI, std::min(sw, ew - ax0), nOut, fo, arena, arena, arena, arena);
       }
       KArgs s = base(0); s.i[I_A] = accOff; s.i[I_B] = oD; s.i[I_C] = accOff; s.i[I_HASB] = 1; launchM(K_SUB, s, mFin, mFin);
     }

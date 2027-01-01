@@ -182,6 +182,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define NR_DBINFO 10
 #define NR_DCT_TRI(u, v) ((u) <= (v) ? (u) * 8 - ((u) * ((u) - 1)) / 2 + (v) - (u) : (v) * 8 - ((v) * ((v) - 1)) / 2 + (u) - (v))
 
+#define NR_STRUN 64        /* k_stats: px per run of samples that share one shift, and the samples in it (even) */
+#define NR_STATRUN(stride) (NR_STRUN / (stride) < 2 ? 2 : (NR_STRUN / (stride) > 32 ? 32 : (NR_STRUN / (stride)) & ~1))
 /* AI refinement (k_ai): a small U-Net corrects the classic result. Weights and layer table: src/nr_ai_weights.h (host), uploaded to the arena.
    Slots the other stages use for other things. Strip buffers of level l are (I_AISW x I_AISH) = (strip width x strip rows) >> l; the strip starts at tile row I_OY.
    Tile origins lie on a 32 px grid of the image, so the 4 px grid of the network is the same for every tile and render region. */
@@ -199,6 +201,8 @@ typedef struct { int i[64]; float f[184]; } KArgs;   /* 992 bytes: stays under t
 #define I_AISKIP I_B      /* mode 5: skip planes added before the ReLU */
 #define I_AISW I_DSW      /* strip width / rows of the output level (mode 3: of the input) */
 #define I_AISH I_DSH
+#define I_AIY0 I_OY        /* conv layers: first output row computed, and how many rows (rows later layers do not read are skipped) */
+#define I_AIYN I_OX
 #define I_AIT I_L         /* mode 1: result of the temporal filter before the spatial stages (3 planes) */
 #define I_AIGN I_S        /* mode 1: noise gain of the temporal filter (std after / before) */
 #define F_AIS0 F_T0       /* noise std of Y, c1, c2 (profile totals) (3) */

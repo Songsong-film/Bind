@@ -116,111 +116,119 @@ NR_FN int nr_hbin(float D) {
   while (b < NR_HBINS - 1 && D >= t) { t *= 1.41421356f; ++b; }
   return b;
 }
-#define NR_STRUN 64     /* k_stats: px per run of samples that share one shift */
 #define NR_STB 8        /* block compared, in cells of 4 px (8 px above 2560 px picture width) */
 #define NR_STR 8        /* largest shift, in cells */
 #define NR_STS (NR_STB + 2 * NR_STR)
 #define NR_STN 128      /* pixels compared in the fine step (16 x 8) */
 #define NR_STKEEP 0.7f  /* a shift must bring the difference below this x that of no shift */
+/* Two passes. I_FIRST = 1: a thread per run of NR_STRUN px in every 2nd sample row: patch distances -> histogram bins of each sample, packed into two floats at I_C.
+   I_FIRST = 0: a thread per sample row: sums, and the histograms counted from those bins. A single pass per row left a GPU waiting for a few hundred very long threads. */
 NR_KERNEL(k_stats) NR_BEGIN NR_GUARD
-  int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE];
-  float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
-  float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS], ha[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; ha[k] = 0.0f; }
-  const int hist = a.f[F_SCMAX] > 0.0f && (y & 1) == 0;   /* a quarter of the sample grid is plenty for a quantile (every 2nd row, every 2nd column) */
-  int gy = a.i[I_SRC_C + 1] + y * stride;
-  for (int ci = 0; ci < cols; ++ci) {
-    int gx = a.i[I_SRC_C] + ci * stride;
-    GP const float* p = SRCC_PX(gx, gy); GP const float* q = SRCF_PX(gx, gy);
-    float c[3], v[3];
-    nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
-    nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
-    for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
-  }
-  /* patch distances, in runs of NR_STRUN px (at most 16 samples) that share one shift */
-  int run = NR_STRUN / stride; run = run < 2 ? 2 : (run > 32 ? 32 : run & ~1);
-  int cell = a.i[I_SRC_C + 2] - a.i[I_SRC_C] > 2560 ? 8 : 4;   /* px */
-  for (int c0 = 0; hist && c0 < cols; c0 += run) {
-    int ox = 0, oy = 0;
-    for (int pass = 0; pass < 2; ++pass) {
-      int bin[16][4], n = 0, moved = 0;                   /* histogram bins of D, DG, ownC, ownF (-1 = not counted) */
-      for (int ci = c0; ci < cols && ci < c0 + run; ci += 2) {
-        int gx = a.i[I_SRC_C] + ci * stride;
-        float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
-        float yc9[9], yf9[9];                               /* luma of each frame on the centre 3x3: its own high-pass energy measures the frame's noise level */
-        for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
-          GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3 + ox, gy + j - 3 + oy); float u[3], w[3];
-          nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
-          nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
-          for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
-          if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
-        }
-        float dc = yc9[4]; float sc = NR_CURVE_AT(dc * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
-        float scC = NR_CURVEC_AT(dc * 0.57735027f), isC2 = 1.0f / (scC * scC);
-        float own, ownC, ownF;
-        {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
-          float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
-          float ec = 0.0f, ef = 0.0f; for (int k = 0; k < 9; ++k) { float e = yc9[k] - mc, q = yf9[k] - mf; ec += e * e; ef += q * q; }
-          own = (1.0f / 9.0f) * a.f[F_INV] * is2; ownC = ec * own; ownF = ef * own;
-        }
-        float D = 0.0f;
-        for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
-          float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
-          float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
-          D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * (ch == 0 ? is2 : isC2);
-        }
-        const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
-        float gd[9]; float gm = 0.0f;
-        for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
-          float acc = 0.0f; for (int jj = 0; jj < 5; ++jj) for (int ii = 0; ii < 5; ++ii) acc += k5[jj] * k5[ii] * dd[j + jj][i + ii][0];
-          gd[j * 3 + i] = acc; gm += acc;
-        }
-        gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
-        float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
-        int same = DG < a.f[F_FWDG];                        /* own noise only where both frames show the same content (no motion, no blur change) */
-        if (!same) moved = 1;
-        bin[n][0] = nr_hbin(D); bin[n][1] = nr_hbin(DG); bin[n][2] = same ? nr_hbin(ownC) : -1; bin[n][3] = same ? nr_hbin(ownF) : -1; ++n;
-      }
-      if (pass == 0) {
-        for (int k = 0; k < n; ++k) hg[bin[k][1]] += 1.0f;
-        if (moved) {                                      /* shift of the surroundings: cell means first, then single pixels; a brightness offset does not count */
-          int cx = a.i[I_SRC_C] + (c0 + n - 1) * stride, bx = 0, by = 0; float z = 0.0f, best = 1e30f;
-          float C[NR_STB * NR_STB], F[NR_STS * NR_STS];
-          for (int j = 0; j < NR_STS; ++j) for (int i = 0; i < NR_STS; ++i) {
-            int X = cx + (i - NR_STS / 2) * cell, Y = gy + (j - NR_STS / 2) * cell, u = i - NR_STR, w = j - NR_STR, in = u >= 0 && u < NR_STB && w >= 0 && w < NR_STB;
-            float t = 0.0f, tc = 0.0f;
-            for (int q = 0; q < 8; ++q) {                 /* 8 pixels of the cell */
-              int px = X + (q & 3) * cell / 4, py = Y + ((q >> 2) * 2 + (q & 1)) * cell / 4;
-              GP const float* pf = SRCF_PX(px, py); t += nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode);
-              if (in) { GP const float* pc = SRCC_PX(px, py); tc += nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
-            }
-            F[j * NR_STS + i] = t; if (in) C[w * NR_STB + u] = tc;
-          }
-          for (int sy = 0; sy <= 2 * NR_STR; ++sy) for (int sx = 0; sx <= 2 * NR_STR; ++sx) {
-            float e = 0.0f, m = 0.0f; for (int j = 0; j < NR_STB; ++j) for (int i = 0; i < NR_STB; ++i) { float d = F[(j + sy) * NR_STS + i + sx] - C[j * NR_STB + i]; e += d * d; m += d; }
-            e -= m * m * (1.0f / (float)(NR_STB * NR_STB));
-            if (sx == NR_STR && sy == NR_STR) z = e;
-            if (e < best) { best = e; bx = (sx - NR_STR) * cell; by = (sy - NR_STR) * cell; }
-          }
-          if (best > NR_STKEEP * z) { bx = 0; by = 0; }
-          int r = cell / 2 + 1, side = 2 * r + 1, sx0 = bx, sy0 = by; best = 1e30f; z = 0.0f;
-          float cp[NR_STN]; for (int k = 0; k < NR_STN; ++k) { GP const float* pc = SRCC_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1); cp[k] = nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
-          for (int q = -1; q < side * side; ++q) {        /* -1: no shift */
-            int sx = q < 0 ? 0 : sx0 + q % side - r, sy = q < 0 ? 0 : sy0 + q / side - r; float e = 0.0f, m = 0.0f;
-            for (int k = 0; k < NR_STN; ++k) { GP const float* pf = SRCF_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4 + sx, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1 + sy); float d = nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode) - cp[k]; e += d * d; m += d; }
-            e -= m * m * (1.0f / (float)NR_STN);
-            if (q < 0) z = e;
-            if (e < best) { best = e; bx = sx; by = sy; }
-          }
-          if (best < NR_STKEEP * z) { ox = bx; oy = by; }
-        }
-        if (ox != 0 || oy != 0) continue;
-      }
-      for (int k = 0; k < n; ++k) { hr[bin[k][0]] += 1.0f; ha[bin[k][1]] += 1.0f; if (bin[k][2] >= 0) { hc[bin[k][2]] += 1.0f; hf[bin[k][3]] += 1.0f; } }
-      break;
+  int stride = a.i[I_STRIDE], cols = a.i[I_COLS], mode = a.i[I_MODE], ncode = ((cols + 1) >> 1) * 2;
+  if (a.i[I_FIRST] == 0) {
+    float s[6]; for (int k = 0; k < 6; ++k) s[k] = 0.0f;
+    float hr[NR_HBINS], hg[NR_HBINS], hc[NR_HBINS], hf[NR_HBINS], ha[NR_HBINS]; for (int k = 0; k < NR_HBINS; ++k) { hr[k] = 0.0f; hg[k] = 0.0f; hc[k] = 0.0f; hf[k] = 0.0f; ha[k] = 0.0f; }
+    int gy = a.i[I_SRC_C + 1] + y * stride;
+    for (int ci = 0; ci < cols; ++ci) {
+      int gx = a.i[I_SRC_C] + ci * stride;
+      GP const float* p = SRCC_PX(gx, gy); GP const float* q = SRCF_PX(gx, gy);
+      float c[3], v[3];
+      nr_rgb2ycc(nr_vf(p[0], mode), nr_vf(p[1], mode), nr_vf(p[2], mode), &c[0], &c[1], &c[2]);
+      nr_rgb2ycc(nr_vf(q[0], mode), nr_vf(q[1], mode), nr_vf(q[2], mode), &v[0], &v[1], &v[2]);
+      for (int k = 0; k < 3; ++k) { float d = v[k] - c[k]; s[k] += d; s[3 + k] += d * d; }
     }
+    if (a.f[F_SCMAX] > 0.0f && (y & 1) == 0) {            /* a quarter of the sample grid is plenty for a quantile (every 2nd row, every 2nd column) */
+      GP const float* z = arena + a.i[I_C] + (y >> 1) * ncode;
+      for (int q = 0; q < ncode; q += 2) {
+        int u = (int)z[q], v = (int)z[q + 1];
+        hr[u & 31] += 1.0f; ha[(u >> 5) & 31] += 1.0f; hg[u >> 10] += 1.0f; if (v > 0) { hc[(v - 1) & 31] += 1.0f; hf[(v - 1) >> 5] += 1.0f; }
+      }
+    }
+    GP float* o = arena + a.i[I_STAT] + y * NR_STATROW; for (int k = 0; k < 6; ++k) o[k] = s[k];
+    for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; o[6 + 2 * NR_HBINS + k] = hc[k]; o[6 + 3 * NR_HBINS + k] = hf[k]; o[6 + 4 * NR_HBINS + k] = ha[k]; }
+    return;
   }
-  GP float* o = arena + a.i[I_STAT] + y * NR_STATROW; for (int k = 0; k < 6; ++k) o[k] = s[k];
-  for (int k = 0; k < NR_HBINS; ++k) { o[6 + k] = hr[k]; o[6 + NR_HBINS + k] = hg[k]; o[6 + 2 * NR_HBINS + k] = hc[k]; o[6 + 3 * NR_HBINS + k] = hf[k]; o[6 + 4 * NR_HBINS + k] = ha[k]; }
+  /* patch distances of one run of samples (at most 16), which share one shift */
+  int run = NR_STATRUN(stride), c0 = x * run, gy = a.i[I_SRC_C + 1] + y * 2 * stride; GP float* z = arena + a.i[I_C] + y * ncode + c0;
+  int cell = a.i[I_SRC_C + 2] - a.i[I_SRC_C] > 2560 ? 8 : 4;   /* px */
+  int ox = 0, oy = 0, first[16];
+  for (int pass = 0; pass < 2; ++pass) {
+    int bin[16][4], n = 0, moved = 0;                   /* histogram bins of D, DG, ownC, ownF (-1 = not counted) */
+    for (int ci = c0; ci < cols && ci < c0 + run; ci += 2) {
+      int gx = a.i[I_SRC_C] + ci * stride;
+      float dd[7][7][3];                                  /* frame - center over a 7x7 window (3x3 patch of the 5x5 blurred guide) */
+      float yc9[9], yf9[9];                               /* luma of each frame on the centre 3x3: its own high-pass energy measures the frame's noise level */
+      for (int j = 0; j < 7; ++j) for (int i = 0; i < 7; ++i) {
+        GP const float* pc = SRCC_PX(gx + i - 3, gy + j - 3); GP const float* pf = SRCF_PX(gx + i - 3 + ox, gy + j - 3 + oy); float u[3], w[3];
+        nr_rgb2ycc(nr_vf(pc[0], mode), nr_vf(pc[1], mode), nr_vf(pc[2], mode), &u[0], &u[1], &u[2]);
+        nr_rgb2ycc(nr_vf(pf[0], mode), nr_vf(pf[1], mode), nr_vf(pf[2], mode), &w[0], &w[1], &w[2]);
+        for (int k = 0; k < 3; ++k) dd[j][i][k] = w[k] - u[k];
+        if (j >= 2 && j <= 4 && i >= 2 && i <= 4) { yc9[(j - 2) * 3 + i - 2] = u[0]; yf9[(j - 2) * 3 + i - 2] = w[0]; }
+      }
+      float dc = yc9[4]; float sc = NR_CURVE_AT(dc * 0.57735027f); float is2 = 1.0f / (sc * sc), lf = a.f[F_LF];
+      float scC = NR_CURVEC_AT(dc * 0.57735027f), isC2 = 1.0f / (scC * scC);
+      float own, ownC, ownF;
+      {                                                   /* own noise: 3x3 luma variance of each frame (quiet pixels set the low quantile) */
+        float mc = 0.0f, mf = 0.0f; for (int k = 0; k < 9; ++k) { mc += yc9[k]; mf += yf9[k]; } mc *= (1.0f / 9.0f); mf *= (1.0f / 9.0f);
+        float ec = 0.0f, ef = 0.0f; for (int k = 0; k < 9; ++k) { float e = yc9[k] - mc, q = yf9[k] - mf; ec += e * e; ef += q * q; }
+        own = (1.0f / 9.0f) * a.f[F_INV] * is2; ownC = ec * own; ownF = ef * own;
+      }
+      float D = 0.0f;
+      for (int ch = 0; ch < 3; ++ch) {                    /* raw patch: centre 3x3 of the window */
+        float m = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) m += dd[j][i][ch]; m *= (1.0f / 9.0f);
+        float e2 = 0.0f; for (int j = 2; j <= 4; ++j) for (int i = 2; i <= 4; ++i) { float e = dd[j][i][ch] - lf * m; e2 += e * e; }
+        D += (ch == 0 ? 0.5f : 0.25f) * e2 * (1.0f / 9.0f) * a.f[F_INV + ch] * (ch == 0 ? is2 : isC2);
+      }
+      const float k5[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
+      float gd[9]; float gm = 0.0f;
+      for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
+        float acc = 0.0f; for (int jj = 0; jj < 5; ++jj) for (int ii = 0; ii < 5; ++ii) acc += k5[jj] * k5[ii] * dd[j + jj][i + ii][0];
+        gd[j * 3 + i] = acc; gm += acc;
+      }
+      gm *= (1.0f / 9.0f); float g2 = 0.0f; for (int k = 0; k < 9; ++k) { float e = gd[k] - lf * gm; g2 += e * e; }
+      float DG = g2 * (1.0f / 9.0f) * a.f[F_INV] * is2;
+      int same = DG < a.f[F_FWDG];                        /* own noise only where both frames show the same content (no motion, no blur change) */
+      if (!same) moved = 1;
+      bin[n][0] = nr_hbin(D); bin[n][1] = nr_hbin(DG); bin[n][2] = same ? nr_hbin(ownC) : -1; bin[n][3] = same ? nr_hbin(ownF) : -1; ++n;
+    }
+    if (pass == 0) {
+      for (int k = 0; k < n; ++k) first[k] = bin[k][1];
+      if (moved) {                                      /* shift of the surroundings: cell means first, then single pixels; a brightness offset does not count */
+        int cx = a.i[I_SRC_C] + (c0 + n - 1) * stride, bx = 0, by = 0; float z = 0.0f, best = 1e30f;
+        float C[NR_STB * NR_STB], F[NR_STS * NR_STS];
+        for (int j = 0; j < NR_STS; ++j) for (int i = 0; i < NR_STS; ++i) {
+          int X = cx + (i - NR_STS / 2) * cell, Y = gy + (j - NR_STS / 2) * cell, u = i - NR_STR, w = j - NR_STR, in = u >= 0 && u < NR_STB && w >= 0 && w < NR_STB;
+          float t = 0.0f, tc = 0.0f;
+          for (int q = 0; q < 8; ++q) {                 /* 8 pixels of the cell */
+            int px = X + (q & 3) * cell / 4, py = Y + ((q >> 2) * 2 + (q & 1)) * cell / 4;
+            GP const float* pf = SRCF_PX(px, py); t += nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode);
+            if (in) { GP const float* pc = SRCC_PX(px, py); tc += nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
+          }
+          F[j * NR_STS + i] = t; if (in) C[w * NR_STB + u] = tc;
+        }
+        for (int sy = 0; sy <= 2 * NR_STR; ++sy) for (int sx = 0; sx <= 2 * NR_STR; ++sx) {
+          float e = 0.0f, m = 0.0f; for (int j = 0; j < NR_STB; ++j) for (int i = 0; i < NR_STB; ++i) { float d = F[(j + sy) * NR_STS + i + sx] - C[j * NR_STB + i]; e += d * d; m += d; }
+          e -= m * m * (1.0f / (float)(NR_STB * NR_STB));
+          if (sx == NR_STR && sy == NR_STR) z = e;
+          if (e < best) { best = e; bx = (sx - NR_STR) * cell; by = (sy - NR_STR) * cell; }
+        }
+        if (best > NR_STKEEP * z) { bx = 0; by = 0; }
+        int r = cell / 2 + 1, side = 2 * r + 1, sx0 = bx, sy0 = by; best = 1e30f; z = 0.0f;
+        float cp[NR_STN]; for (int k = 0; k < NR_STN; ++k) { GP const float* pc = SRCC_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1); cp[k] = nr_vf(pc[0], mode) + nr_vf(pc[1], mode) + nr_vf(pc[2], mode); }
+        for (int q = -1; q < side * side; ++q) {        /* -1: no shift */
+          int sx = q < 0 ? 0 : sx0 + q % side - r, sy = q < 0 ? 0 : sy0 + q / side - r; float e = 0.0f, m = 0.0f;
+          for (int k = 0; k < NR_STN; ++k) { GP const float* pf = SRCF_PX(cx - NR_STB * cell / 2 + ((k & 15) * 2 + ((k >> 4) & 1)) * cell / 4 + sx, gy - NR_STB * cell / 2 + (k >> 4) * cell + 1 + sy); float d = nr_vf(pf[0], mode) + nr_vf(pf[1], mode) + nr_vf(pf[2], mode) - cp[k]; e += d * d; m += d; }
+          e -= m * m * (1.0f / (float)NR_STN);
+          if (q < 0) z = e;
+          if (e < best) { best = e; bx = sx; by = sy; }
+        }
+        if (best < NR_STKEEP * z) { ox = bx; oy = by; }
+      }
+      if (ox != 0 || oy != 0) continue;
+    }
+    for (int k = 0; k < n; ++k) { z[2 * k] = (float)(bin[k][0] + 32 * bin[k][1] + 1024 * first[k]); z[2 * k + 1] = bin[k][2] >= 0 ? (float)(1 + bin[k][2] + 32 * bin[k][3]) : 0.0f; }
+    break;
+  }
 NR_END
 
 /* quantile (25%) of a log-binned histogram, interpolated in the log domain */
@@ -845,6 +853,9 @@ NR_END
    1 = one round: vectors of the cells I_STEP away compete, then a least squares step to the sub-pixel optimum, both held to the neighbours' vectors (F_FLLAM). */
 /* cp = the 32 centre samples. Stops once the sum exceeds lim (it only grows): that vector has lost */
 NR_FN float nr_dcost(PV const float* cp, GP const float* n, int w, int h, int X, int Y, float vx, float vy, float fo, float lim) {
+#ifdef NR_HOST_DCOST
+  float r; if (NR_HOST_DCOST(cp, n, w, h, X, Y, vx, vy, fo, lim, &r)) return r;   /* the CPU backend's AVX2 version (nr_cpu_dense.h), bit-identical */
+#endif
   float s = 0.0f; int ix = (int)floorf(vx + 0.5f), iy = (int)floorf(vy + 0.5f), whole = fabsf(vx - (float)ix) + fabsf(vy - (float)iy) < 1e-3f;
   for (int j = 0; j < 8 && s <= lim; ++j) for (int q = 0; q < 4; ++q) {
     int u = X + 2 * q + (j & 1) - 2, t = Y + j - 2;
@@ -1614,7 +1625,7 @@ NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
   int mode = a.i[I_FIRST], w = a.i[I_EW], h = a.i[I_EH], sw = a.i[I_AISW], sr = a.i[I_AISH], spx = sw * sr;
   if (mode == 2 || mode >= 4) {
     float acc[NR_AI_G];
-    int g = y / sr, sy = y - g * sr, cin = a.i[I_AICIN], taps = mode == 2 ? 9 : 4;
+    int g = y / a.i[I_AIYN], sy = y - g * a.i[I_AIYN] + a.i[I_AIY0], cin = a.i[I_AICIN], taps = mode == 2 ? 9 : 4;
     GP const float* W = arena + a.i[I_AIW] + g * (cin * taps + 1) * NR_AI_G;
     NR_UNROLL for (int co = 0; co < NR_AI_G; ++co) acc[co] = W[cin * taps * NR_AI_G + co];
     if (mode == 5) {
@@ -1651,7 +1662,7 @@ NR_KERNEL(k_ai) NR_BEGIN NR_GUARD
   float ln = o[0] * 0.57735027f, cy = NR_CURVE_AT(ln), cc = NR_CURVEC_AT(ln);
   sg[0] = fmaxf(a.f[F_AIS0] * cy, 1e-5f); sg[1] = fmaxf(a.f[F_AIS0 + 1] * cc, 1e-5f); sg[2] = fmaxf(a.f[F_AIS0 + 2] * cc, 1e-5f);
   if (mode == 3) {
-    if (y < NR_AI_PAD || y >= sr - NR_AI_PAD) return;
+    if (y >= sr) return;                                  /* strip end. The host never launches past it, but without this exit pocl compiles the whole kernel worse (AI about 25% slower) */
     for (int c = 0; c < 3; ++c) arena[a.i[I_AIOUT] + c * px + i] = arena[a.i[I_AIIN] + c * spx + y * sw + x] * sg[c] * a.f[F_AIAMT];
     return;
   }

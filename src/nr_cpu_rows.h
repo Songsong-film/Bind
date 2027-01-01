@@ -1,4 +1,4 @@
-// nr_cpu_rows.h - CPU 백엔드의 웨이블릿 단계(k_blur, k_shrink)를 한 행에 8 화소씩 계산하는 AVX2 구현
+// nr_cpu_rows.h - CPU 백엔드의 웨이블릿 단계(k_blur, k_shrink)와 공간 필터(k_nlm)를 한 행에 8 화소씩 계산하는 AVX2 구현
 // 세밀한 모션이 프레임마다 이 둘을 되풀이해 렌더 시간에서 큰 몫을 차지한다. 공용 커널과 같은 식, 같은 순서이고 FMA 를 쓰지 않아 결과가 비트까지 같다 (tests/nr_region_test.cpp 가 검사).
 // 타일 가장자리(이웃이 타일 밖인 화소)와 샤프닝은 공용 커널로 계산한다. AVX2 가 없는 CPU 와 ARM 은 공용 커널만 쓴다.
 #pragma once
@@ -63,7 +63,57 @@ NR_AVX2_ONLY inline void shrink_row(int y, float* ar, const KArgs& a, KRowPx px)
   }
   for (int x = g.x0; x < g.x1; ++x) { if (x == b && e > b) x = e; if (x < g.x1) px(x - g.x0, y, ar, nullptr, nullptr, nullptr, a); }
 }
+// k_nlm 의 본 패스(I_FIRST = 0): 화소 넷 묶음의 5x5 패치 거리를 8 화소 폭 읽기 다섯 번으로 구한다. 지수 함수는 공용 커널과 같은 expf 를 그대로 쓴다. 이웃이 타일 밖으로 나가는 묶음은 공용 커널로
+NR_AVX2_ONLY inline void nlm_row(int y, float* ar, const KArgs& a, KRowPx pxf) {
+  static_assert(NR_NLW == 4, "nlm_row filters 4 pixels at a time");
+  const int lo = (int)a.f[F_LOFS], gx0 = lo & 4095, gw = a.i[I_W], Y = y + (lo >> 12), w = a.i[I_EW], h = a.i[I_EH], R = a.i[I_RAD]; const ptrdiff_t px = (ptrdiff_t)w * h;
+  if (a.i[I_FIRST]) { for (int x = 0; x < gw; ++x) pxf(x, y, ar, nullptr, nullptr, nullptr, a); return; }
+  const float* T = ar + a.i[I_A], * Q = ar + a.i[I_C], * Gd = a.i[I_GUIDE] > 0 ? ar + a.i[I_GUIDE] : nullptr, * G = ar + a.i[I_G], * S = ar + a.i[I_S]; float* O = ar + a.i[I_B]; const float cW = a.f[F_NCW];
+  auto rowp = [&](int v) { return (ptrdiff_t)std::max(0, std::min(h - 1, v)) * w; };
+  const __m128 z = _mm_setzero_ps(), gh = _mm_set1_ps(a.f[F_GH]), nct = _mm_set1_ps(a.f[F_NCT]), k25 = _mm_set1_ps(1.0f / 25.0f);
+  for (int x = 0; x < gw; ++x) {
+    const int x0 = (gx0 + x) * 4; if (x0 - 2 - R < 0 || x0 + 5 + R >= w) { pxf(x, y, ar, nullptr, nullptr, nullptr, a); continue; }
+    const ptrdiff_t i = (ptrdiff_t)Y * w + x0; __m256 cp[5]; for (int j = 0; j < 5; ++j) cp[j] = _mm256_loadu_ps(T + rowp(Y + j - 2) + x0 - 2);
+    alignas(16) float inv[4], hh[4], gt[4], ic1[4], ic2[4];
+    for (int k = 0; k < 4; ++k) {
+      const float g = G[i + k], ln = T[i + k] * 0.57735027f, sc = NR_CURVE_AT(ln), scC = NR_CURVEC_AT(ln), sig = a.f[F_SIGY] * g * sc, g2 = 1.0f / fmaxf(g * g * scC * scC, 1e-12f);
+      inv[k] = 1.0f / fmaxf(sig * sig, 1e-12f); ic1[k] = a.f[F_INV + 1] * g2; ic2[k] = a.f[F_INV + 2] * g2; gt[k] = a.f[F_DETAIL] * S[i + k]; hh[k] = a.f[F_NLMH] * (1.0f + 2.0f * gt[k]);
+    }
+    const __m128 vi = _mm_load_ps(inv), vh = _mm_load_ps(hh), v1 = _mm_load_ps(ic1), v2 = _mm_load_ps(ic2), q1 = cW > 0.0f ? _mm_loadu_ps(Q + i) : z, q2 = cW > 0.0f ? _mm_loadu_ps(Q + px + i) : z, gd = Gd ? _mm_loadu_ps(Gd + i) : z;
+    __m128 a0 = z, a1 = z, a2 = z, ws = z, wm = z, wsc = z, wmc = z;
+    for (int dy = -R; dy <= R; ++dy) {
+      const float* r[5]; for (int j = 0; j < 5; ++j) r[j] = T + rowp(Y + dy + j - 2) + x0 - 2;
+      const ptrdiff_t yy = rowp(Y + dy);
+      for (int dx = -R; dx <= R; ++dx) {
+        if (dx == 0 && dy == 0) continue;
+        __m256 s = _mm256_setzero_ps(); for (int j = 0; j < 5; ++j) { const __m256 d = _mm256_sub_ps(cp[j], _mm256_loadu_ps(r[j] + dx)); s = _mm256_add_ps(s, _mm256_mul_ps(d, d)); }
+        alignas(32) float col[8]; _mm256_store_ps(col, s); const int ring = std::min(8, std::max(std::abs(dx), std::abs(dy))); const ptrdiff_t j2 = yy + x0 + dx;
+        __m128 D = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_load_ps(col), _mm_loadu_ps(col + 1)), _mm_loadu_ps(col + 2)), _mm_loadu_ps(col + 3)), _mm_load_ps(col + 4));
+        D = _mm_mul_ps(_mm_mul_ps(D, k25), vi);
+        __m128 ex = _mm_mul_ps(_mm_max_ps(_mm_sub_ps(D, _mm_set1_ps(a.f[F_ND0 + ring - 1])), z), vh);
+        if (Gd) { const __m128 dg = _mm_sub_ps(gd, _mm_loadu_ps(Gd + j2)); ex = _mm_add_ps(ex, _mm_mul_ps(_mm_max_ps(_mm_sub_ps(_mm_mul_ps(_mm_mul_ps(dg, dg), vi), _mm_set1_ps(2.0f * a.f[F_GD0 + ring - 1])), z), gh)); }
+        alignas(16) float e[4], ec[4]; _mm_store_ps(e, ex); for (float& v : e) v = expf(-v);
+        const __m128 wt = _mm_load_ps(e); __m128 wc = wt;
+        if (cW > 0.0f) {
+          const __m128 d1 = _mm_sub_ps(_mm_loadu_ps(Q + j2), q1), d2 = _mm_sub_ps(_mm_loadu_ps(Q + px + j2), q2);
+          _mm_store_ps(ec, _mm_max_ps(_mm_sub_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(d1, d1), v1), _mm_mul_ps(_mm_mul_ps(d2, d2), v2)), nct), z)); for (float& v : ec) v = expf(-v * cW);
+          wc = _mm_mul_ps(wt, _mm_load_ps(ec));
+        }
+        a0 = _mm_add_ps(a0, _mm_mul_ps(wt, _mm_loadu_ps(T + j2))); a1 = _mm_add_ps(a1, _mm_mul_ps(wc, _mm_loadu_ps(T + px + j2))); a2 = _mm_add_ps(a2, _mm_mul_ps(wc, _mm_loadu_ps(T + 2 * px + j2)));
+        wsc = _mm_add_ps(wsc, wc); wmc = _mm_max_ps(wmc, wc); ws = _mm_add_ps(ws, wt); wm = _mm_max_ps(wm, wt);
+      }
+    }
+    alignas(16) float A0[4], A1[4], A2[4], W0[4], M0[4], W1[4], M1[4]; _mm_store_ps(A0, a0); _mm_store_ps(A1, a1); _mm_store_ps(A2, a2); _mm_store_ps(W0, ws); _mm_store_ps(M0, wm); _mm_store_ps(W1, wsc); _mm_store_ps(M1, wmc);
+    for (int k = 0; k < 4; ++k) {
+      const float c0 = T[i + k], c1 = T[px + i + k], c2 = T[2 * px + i + k]; float b0 = A0[k] + M0[k] * c0, b1 = A1[k] + M1[k] * c1, b2 = A2[k] + M1[k] * c2, s0 = W0[k] + M0[k], s1 = W1[k] + M1[k];
+      if (s0 < 1e-12f) { b0 = c0; s0 = 1.0f; }
+      if (s1 < 1e-12f) { b1 = c1; b2 = c2; s1 = 1.0f; }
+      const float ka = 1.0f - gt[k]; O[i + k] = c0 + ka * a.f[F_AMT] * (b0 / s0 - c0); O[px + i + k] = c1 + ka * a.f[F_AMT + 1] * (b1 / s1 - c1); O[2 * px + i + k] = c2 + ka * a.f[F_AMT + 2] * (b2 / s1 - c2);
+    }
+  }
+}
 #else
+inline void nlm_row(int, float*, const KArgs&, KRowPx) {}
 inline void blur_row(int, float*, const KArgs&, KRowPx) {}
 inline void shrink_row(int, float*, const KArgs&, KRowPx) {}
 #endif
