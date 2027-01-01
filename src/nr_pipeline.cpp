@@ -67,6 +67,10 @@ static NoiseCalib compute_calib(const Params& P) {
       m /= 9.f; float e = 0; for (int c = 0; c < 9; ++c) { float t = d[c] - lf * m; e += t * t; }
       const float D = e / 9.f * inv[0]; ws += D; ws2 += (double)D * D;
     }
+    { const int C = S / 4; std::vector<float> q(C * C, 0.f); double e = 0;   // 영역 일치 검사 (k_dense 2, 3 과 같은 식)
+      for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) q[(y / 4) * C + x / 4] += (B[0][y * S + x] - A[0][y * S + x]) / 16.f;
+      for (int y = 0; y < C; ++y) for (int x = 0; x < C; ++x) { float d = 0; for (int j = -1; j <= 1; ++j) for (int k = -1; k <= 1; ++k) d += (j ? 0.25f : 0.5f) * (k ? 0.25f : 0.5f) * q[(y + j + C) % C * C + (x + k + C) % C]; e += d * d; }
+      K.mmD0 = (float)std::max(1e-9, e / (C * C) * inv[0]); }
     mu = ws / N; K.twD0 = (float)mu; K.twSD = (float)std::sqrt(std::max(1e-12, ws2 / N - mu * mu));
   }
   { // NLM: 같은 프레임 안 두 위치의 5x5 루마 패치 거리. 상관된 노이즈는 가까운 위치일수록 거리가 작다 -> 링별 평균
@@ -156,8 +160,9 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
   const bool w2 = P.spatial && P.wien2 > 0.f;                // 2단계 오라클 위너 (평면 3개 추가)
   const bool tg = P.tGuide > 0 && nNb > 0;                    // 시간 필터 가이드 평면 (프레임당 1장)
   const bool fine = P.fineMotion && P.motionRange > 0 && nNb > 0;   // 세밀한 모션: 한 장씩 노이즈를 줄인 프레임(3평면씩)과 4x4 화소 벡터
+  const bool rmatch = fine && P.mmW > 0.f;                    // 영역 일치 검사: 이웃마다 칸당 1값
   const bool useAI = P.ai && P.aiAmt > 0.f && P.spatial && !nvOnly, aiNb = useAI || P.view >= 9;   // aiNb: AI 가 보는, 위치를 맞춘 앞뒤 프레임 (6 평면)
-  const int planes = nvOnly ? 3 : 3 * nU + 19 + (aiNb ? 6 : 0) + (fine ? 3 * nU + nNb / 8 + 2 : 0) + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
+  const int planes = nvOnly ? 3 : 3 * nU + 19 + (aiNb ? 6 : 0) + (fine ? 3 * nU + nNb / 8 + 2 + (rmatch ? nNb / 16 + 1 : 0) : 0) + (nU > 13 ? (nU + 15) / 16 : 0) + (w2 ? 3 : 0) + (tg ? nU : 0), Hh = halo_for(P);   // 1/4 해상도 평면과 모션 벡터는 남는 1 평면에 들어간다 (13프레임까지). 그보다 많으면 늘린다
   const bool useME = P.motionRange > 0 && nNb > 0;
   const bool dct = P.spatial && P.dctw > 0.f && !P.sharpen;   // 8x8 DCT 위너 (샤프닝을 켜면 웨이블릿 대역의 샤프닝을 덮어쓰므로 쓰지 않는다)
   const bool fb = useME && P.fbTol > 0.f;                     // 순/역 모션 일관성 검사: 역방향(이웃 -> 센터) 벡터도 구한다
@@ -259,7 +264,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
     const int oMVG = oMVP + nNb * bw * bh * 2, oMVGS = oMVG + nNb * 4;   // 타일 지배 모션 (이웃마다 gx, gy, valid, -), 그 계산용 임시 공간
     if (fb && oMVGS + NR_MVG_SCR + 4 + NR_MVG_SCR5 + bw * bh > oD + 3 * px) { err = "internal layout overflow (fb)"; std::string e2; be.finish(e2); be.release(arena); return false; }
     const int oDS = (w2 ? oDB + 3 * px : oS + px), oMVC = oDS + nU * dsPx, oMVF = oMVC + nNb * cbw * cbh * 2, oMVE = oMVF + nNb * bw * bh * 2, oGd = oMVE, oPR = oGd + (tg ? nU * px : 0);
-    const int cw4 = (ew + NR_DVC - 1) / NR_DVC, ch4 = (eh + NR_DVC - 1) / NR_DVC, oDV = oPR + (fine ? 3 * nU * px : 0), oAN = oDV + (fine ? (nNb + 1) * cw4 * ch4 * 2 : 0), oEnd = oAN + (aiNb ? 6 * px : 0);   // 벡터: 이웃마다 하나 + 임시 하나
+    const int cw4 = (ew + NR_DVC - 1) / NR_DVC, ch4 = (eh + NR_DVC - 1) / NR_DVC, oDV = oPR + (fine ? 3 * nU * px : 0), oMM = oDV + (fine ? (nNb + 1) * cw4 * ch4 * 2 : 0), oAN = oMM + (rmatch ? nNb * cw4 * ch4 : 0), oEnd = oAN + (aiNb ? 6 * px : 0);   // 벡터: 이웃마다 하나 + 임시 하나
     if ((size_t)oEnd > extPx * planes) { err = "internal layout overflow"; std::string e2; be.finish(e2); be.release(arena); return false; }
     auto base = [&](int) { KArgs a = mk(); a.i[I_EW] = ew; a.i[I_EH] = eh; a.i[I_MODE] = P.gammaMode; a.i[I_INFO] = (int)offInfo;
       for (int q = 0; q < 8; ++q) { a.f[F_CURVE + q] = P.curve[q]; a.f[F_CURVEC + q] = P.curveC[q]; } a.f[F_DETAIL] = P.detail; a.f[F_SU] = P.structUnit; return a; };
@@ -414,7 +419,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       if ((farMask >> (n - 1)) & 1) continue;
       const int out = oDV + (n - 1) * cw4 * ch4 * 2, tmp = oDV + nNb * cw4 * ch4 * 2;
       KArgs a = base(0); a.i[I_A] = oPR; a.i[I_B] = oPR + 3 * n * px; a.i[I_NBIDX] = n; a.f[F_INV] = inv[0]; a.i[I_BW] = bw; a.i[I_BH] = bh;
-      int mC = mTmp + 2 * NR_DVC, mIt[8];                        // 시간 필터가 이웃 칸까지 섞어 읽는다. 다듬기 한 번마다 I_STEP 칸 떨어진 벡터를 읽는다
+      int mC = mTmp + 2 * NR_DVC + (rmatch ? NR_DVC * (NR_MMR + 2) : 0), mIt[8];                        // 시간 필터가 이웃 칸까지 섞어 읽는다. 다듬기 한 번마다 I_STEP 칸 떨어진 벡터를 읽는다
       for (int it = P.dvIter - 1; it >= 0; --it) { mIt[it] = mC; mC += NR_DVC * (it < P.dvIter - 2 ? 2 : 1); }
       auto cells = [&](KArgs& k, int m) { launchG(K_DENSE, k, std::max(0, cx - m) / NR_DVC, std::max(0, cy - m) / NR_DVC, std::min(cw4, (cx + cw + m + NR_DVC - 1) / NR_DVC), std::min(ch4, (cy + ch + m + NR_DVC - 1) / NR_DVC)); };
       { KArgs z = a; z.i[I_MVF] = oMVF + (n - 1) * bw * bh * 2; z.i[I_MVP] = fb ? oMVP + (n - 1) * bw * bh * 2 : 0; z.i[I_FL] = sub ? oFL + (n - 1) * bw * bh * 4 : 0; z.f[F_MEZERO] = P.dvZero; z.i[I_C] = (P.dvIter & 1) ? tmp : out;
@@ -437,6 +442,15 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
       for (int c = 0; c < 3; ++c) a.f[F_LTT + c] = (c == 0 ? P.light : P.lightC) * 1.41421356f * P.sigma[c][kBands - 1];
       for (int n = 1; n < nU; ++n) a.f[F_LTDT + n - 1] = (float)(frIdx[n] - J.centerIdx);
       be.launch(K_LIGHT, bw, bh, a, arena, arena, arena, arena);
+    }
+    if (rmatch) for (int n = 1; n < nU; ++n) {                  // 영역 일치 검사. 임시 평면: 벡터를 다듬을 때 쓴 여분의 벡터장(칸당 2값)
+      if ((farMask >> (n - 1)) & 1) continue;
+      const int t0 = oDV + nNb * cw4 * ch4 * 2, t1 = t0 + cw4 * ch4, out = oMM + (n - 1) * cw4 * ch4;
+      KArgs a = base(0); a.i[I_A] = oDS; a.i[I_B] = oDS + n * dsPx; a.i[I_NBIDX] = n; a.i[I_BW] = bw; a.i[I_BH] = bh; a.i[I_LT] = lt ? oLT + (n - 1) * bw * bh * 4 : 0;
+      a.f[F_INV] = inv[0] / K.mmD0; a.f[F_MMTOL] = P.mmTol; a.f[F_MMCAP] = P.mmCap; a.f[F_MMOFS] = P.mmOfs; a.f[F_MMINV] = 1.f / P.mmW;
+      const int in[4] = { oDV + (n - 1) * cw4 * ch4 * 2, t0, t1, t0 }, to[4] = { t0, t1, t0, out }, mx[4] = { NR_MMR + 1, NR_MMR, 0, 0 }, my[4] = { NR_MMR + 1, NR_MMR, NR_MMR, 0 };
+      for (int q = 0; q < 4; ++q) { a.i[I_FIRST] = 2 + q; a.i[I_M] = in[q]; a.i[I_C] = to[q]; const int mX = mTmp + NR_DVC * (1 + mx[q]), mY = mTmp + NR_DVC * (1 + my[q]);
+        launchG(K_DENSE, a, std::max(0, cx - mX) / NR_DVC, std::max(0, cy - mY) / NR_DVC, std::min(cw4, (cx + cw + mX + NR_DVC - 1) / NR_DVC), std::min(ch4, (cy + ch + mY + NR_DVC - 1) / NR_DVC)); }
     }
     {
       KArgs a = base(0); a.i[I_A] = cenOff; a.i[I_NB] = oFr + 3 * px; a.i[I_NN] = nNb; a.i[I_C] = oT; a.i[I_G] = oG; a.i[I_M] = oM; a.i[I_SEARCH] = P.searchR;
@@ -468,6 +482,7 @@ bool run_pipeline(Backend& be, const RenderJob& J, std::string& err, bool* outOf
         for (int n = 1; n < nU; ++n) { const int d = frIdx[n] - J.centerIdx, q = d > 0 ? 1 : 0; if (std::abs(d) < dl[q] && !((farMask >> (n - 1)) & 1)) { dl[q] = std::abs(d); sl[q] = n; } }
         a.i[I_AINB] = oAN; a.i[I_AINBS] = sl[0] | (sl[1] << 8);
       }
+      if (rmatch) a.i[I_MM] = oMM;
       if (fine) { a.i[I_PR] = oPR; a.i[I_DV] = oDV; a.f[F_DVT] = P.dvT; a.f[F_DVF] = P.dvF; }
       // 넓은 영역 검사의 칸 평균 평면: 시간 필터가 끝날 때까지 비어 있는 작업 평면(oO, oS, oDB 는 붙어 있고 oN 은 따로)에 둔다. 자리가 모자라면(프레임이 많으면) 커널이 직접 평균한다
       const int wm1 = w2 ? 7 : 4;

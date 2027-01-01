@@ -100,6 +100,7 @@ void block_band_sigmas(std::vector<float> cur[3], float sg[3][kBands], int nc = 
 const int kCell[kBands] = { 8, 8, 16, 16, 32 };
 const float kPct = 0.2f;
 constexpr float kStillCam = 0.35f, kStillPx = 0.6f, kStillShare = 0.6f;   // tripod_cpu: 카메라 이동량의 상한(px), 멈춘 블록으로 보는 이동량(px), 멈춘 블록의 비율 하한. 실측(영상 8개): 삼각대 0.10~0.17 px / 0.86~0.90, 그 밖의 촬영 0.72 px 이상 / 0.10 이하, 멈추기 직전의 틸트 0.47 px / 0.75
+constexpr float kCoarseMax = 1.25f;   // 지점 찾기·지점 분석: 거친 대역 / 가는 대역 노이즈 비율의 상한 (프레임 전체의 보통 값 대비 배수)
 constexpr float kTemporalSigmaBiasY = 1.15f, kTemporalSigmaBiasC = 1.5f;   // 시간 추정 프로파일 보정 배율: 루마 / 색차 (analyze_cpu 끝부분 설명 참고)
 void block_cells(std::vector<float> cur[3], std::vector<float> cells[3][kBands]) {
   const int B = kB; std::vector<float> tmp(B * B), nxt(B * B);
@@ -381,8 +382,8 @@ bool find_noisiest_cpu(const ImgRef& s, int mode, const ImgRef* nb, NoiseSpot& o
   const int n1 = std::min(W, H) >= 4 * B ? 2 : 1, R = n1 * B, nBlk = n1 * n1, nx = std::min(W / R, 16), ny = std::min(H / R, 9), nReg = nx * ny;
   auto regX = [&](int i) { return s.x1 + (nx > 1 ? (int)((long long)(i % nx) * (W - R) / (nx - 1)) : (W - R) / 2); };
   auto regY = [&](int i) { return s.y1 + (ny > 1 ? (int)((long long)(i / nx) * (H - R) / (ny - 1)) : (H - R) / 2); };
-  struct Meas { float tot = 0, het = 0; };
-  auto measure = [](std::vector<float> cur[3]) { std::vector<float> cl[3][kBands]; block_cells(cur, cl); const float y = robust_total(cl), c = robust_total_c(cl); Meas m; m.tot = std::sqrt(y * y + c * c);
+  struct Meas { float v[3][kBands] = {}, het = 0; };
+  auto measure = [](std::vector<float> cur[3]) { std::vector<float> cl[3][kBands]; block_cells(cur, cl); Meas m; for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) m.v[c][b] = pct_of(cl[c][b], kPct);
     for (int b = 0; b < 2; ++b) m.het = std::max(m.het, pct_of(cl[0][b], 0.8f) / std::max(1e-9f, pct_of(cl[0][b], 0.2f))); return m; };
   // 영역의 값 = 블록 값의 아래쪽 중앙값(블록 하나만 튀는 영역은 고르지 않는다), 이상 징후(het, 평탄도)는 가장 나쁜 블록
   auto lowMedian = [&](const std::vector<float>& v, int reg) { std::vector<float> t(v.begin() + reg * nBlk, v.begin() + (reg + 1) * nBlk); std::sort(t.begin(), t.end()); return t[(nBlk - 1) / 2]; };
@@ -390,7 +391,12 @@ bool find_noisiest_cpu(const ImgRef& s, int mode, const ImgRef* nb, NoiseSpot& o
   auto take = [&](int i, float v, bool clean, bool temporal) { out.x1 = regX(i); out.y1 = regY(i); out.x2 = out.x1 + R; out.y2 = out.y1 + R; out.sigma = v; out.clean = clean; out.temporal = temporal; };
   const int nAll = nReg * nBlk; std::vector<float> S(nAll), D(nAll), hetD(nAll), F(nAll);
   auto bx = [&](int id) { return regX(id / nBlk) + (id % nBlk % n1) * B; }; auto by = [&](int id) { return regY(id / nBlk) + (id % nBlk / n1) * B; };
-  parallel_for(nAll, [&](int id) { std::vector<float> cur[3]; load_block(s, mode, bx(id), by(id), cur); S[id] = measure(cur).tot; });
+  // 블록의 노이즈 총량. 탐색 범위(±32 px)보다 빠르게 움직이는 피사체의 흐릿한 무늬는 S 와 D 에 똑같이 남아 노이즈로 보인다(D = S, 가는 대역의 셀은 고르다).
+  // 그런 무늬는 거친 대역에만 몰리므로, 거친 대역은 프레임의 보통 블록에서 본 가는 대역 대비 비율의 kCoarseMax 배까지만 센다
+  std::vector<Meas> SM(nAll); parallel_for(nAll, [&](int id) { std::vector<float> cur[3]; load_block(s, mode, bx(id), by(id), cur); SM[id] = measure(cur); });
+  float typ[3][kBands]; for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) { std::vector<float> r; for (const Meas& m : SM) if (m.v[c][0] > 1e-6f) r.push_back(m.v[c][b] / m.v[c][0]); typ[c][b] = r.empty() ? 1e9f : pct_of(r, 0.5f); }
+  auto total = [&](const Meas& m, bool cap) { float t = 0; for (int c = 0; c < 3; ++c) for (int b = 0; b < kBands; ++b) { const float v = b < 2 || !cap ? m.v[c][b] : std::min(m.v[c][b], kCoarseMax * typ[c][b] * m.v[c][0]); t += v * v; } return std::sqrt(t); };
+  std::vector<float> S0(nAll), D0(nAll); for (int i = 0; i < nAll; ++i) { S[i] = total(SM[i], true); S0[i] = total(SM[i], false); }   // S0, D0: 상한 없는 값 (질감인지 가르는 D/S 비교에만 쓴다)
   std::vector<int> ord; for (int i = 0; i < nReg; ++i) { const float v = lowMedian(S, i); if (v > 1e-5f && std::isfinite(v)) ord.push_back(i); }   // 검은 띠·클리핑·깨진 화소 제외
   if (ord.empty()) return false;
   std::sort(ord.begin(), ord.end(), [&](int a, int b) { return lowMedian(S, a) > lowMedian(S, b); });
@@ -400,11 +406,11 @@ bool find_noisiest_cpu(const ImgRef& s, int mode, const ImgRef* nb, NoiseSpot& o
     float best = std::max(0.f, floor), loose = 0; int looseI = -1; bool found = false, moved = lowMedian(S, ord[0]) <= floor; const size_t step = 16;
     for (size_t i0 = 0; i0 < ord.size() && lowMedian(S, ord[i0]) > best; i0 += step) {
       const size_t n = std::min(step, ord.size() - i0);
-      parallel_for((int)n * nBlk, [&](int q) { const int id = ord[i0 + q / nBlk] * nBlk + q % nBlk; std::vector<float> d[3]; aligned_diff(s, *nb, mode, bx(id), by(id), d); const Meas m = measure(d); D[id] = m.tot; hetD[id] = m.het; });
+      parallel_for((int)n * nBlk, [&](int q) { const int id = ord[i0 + q / nBlk] * nBlk + q % nBlk; std::vector<float> d[3]; aligned_diff(s, *nb, mode, bx(id), by(id), d); const Meas m = measure(d); D[id] = total(m, true); D0[id] = total(m, false); hetD[id] = m.het; });
       bool moving = false;
       for (size_t k = 0; k < n; ++k) { const int i = ord[i0 + k]; const float vs = lowMedian(S, i), vd = lowMedian(D, i), v = std::min(vs, vd); if (!(vd > 1e-3f * vs)) continue;
         moving = true; if (worstOf(hetD, i) > 1.6f) continue;
-        if (vd >= 0.85f * vs) { if (v > best) { best = v; found = true; take(i, v, true, true); } } else if (v > loose) { loose = v; looseI = i; } }
+        if (lowMedian(D0, i) >= 0.85f * lowMedian(S0, i)) { if (v > best) { best = v; found = true; take(i, v, true, true); } } else if (v > loose) { loose = v; looseI = i; } }
       moved = moved || moving; if (!moving) break;   // 차이가 전혀 없으면 복제 프레임이다: 이 이웃으로는 확인할 수 없다
     }
     if (found) return true;
@@ -425,6 +431,9 @@ bool analyze_spot_cpu(const ImgRef& s, int mode, const NoiseSpot& spot, float ou
   float whole[3][kBands], own[8]; ProfileInfo wi, si; const int roi[4] = { spot.x1, spot.y1, spot.x2, spot.y2 };
   if (!analyze_cpu(s, mode, whole, curveOut, err, nullptr, nullptr, nbs, nNb, &wi)) return false;
   if (!analyze_cpu(s, mode, out, own, err, roi, usedBlocks, nbs, nNb, &si)) return false;
+  // 지점의 거친 대역 상한: 지점 안에서 피사체가 탐색 범위보다 빠르게 움직이면 어긋난 무늬가 거친 대역 노이즈로 측정된다(SONY: 실제의 6~20 배, 옷의 로고까지 지웠다).
+  // 프레임 전체의 값은 블록들의 중앙값이라 움직이는 피사체에 흔들리지 않는다. 지점이 더 시끄러운 만큼(가는 두 대역의 비)은 그대로 인정한다
+  for (int c = 0; c < 3; ++c) { const float f = std::hypot(out[c][0], out[c][1]) / std::max(1e-9f, std::hypot(whole[c][0], whole[c][1])); for (int b = 2; b < kBands; ++b) out[c][b] = std::min(out[c][b], kCoarseMax * f * whole[c][b]); }
   double sum = 0; for (int y = spot.y1; y < spot.y2; ++y) for (int x = spot.x1; x < spot.x2; ++x) sum += lumaY(s, mode, x, y);
   const float L = std::min(1.f, std::max(0.f, (float)(sum * 0.57735027 / ((double)(spot.x2 - spot.x1) * (spot.y2 - spot.y1)))));
   auto tot = [](const float sg[3][kBands], int c0, int c1) { double e = 0; for (int c = c0; c < c1; ++c) for (int b = 0; b < kBands; ++b) e += (double)sg[c][b] * sg[c][b]; return (float)std::sqrt(e); };

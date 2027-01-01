@@ -11,6 +11,7 @@ namespace nr {
 //          fb(0/1) 순/역 모션 일관성으로 기본 벡터 전파, fbTol(px) fbRad(블록) fbMin fbMfr(역방향 정밀 탐색 반경)
 //          tFar(0..12) 센터와 간격이 이보다 큰 "먼 프레임"은 모션 추정 없이, 움직임이 없는 곳에서만 평균 (0 = 모든 프레임 모션 추정). tFarS tFarR: 먼 프레임 조건
 //          twOfs twW 넓은 영역 일치 검사의 허용 거리와 폭 (노이즈 표준편차 배수), twW = 0: 끔
+//          mmOfs mmW mmTol mmCap 영역 일치 검사: 허용 불일치(순수 노이즈 = 1), 폭(0 = 끔), 허용하는 어긋남(px), 칸 하나의 상한 (fine 이 켜져 있을 때만)
 //          tcD0 tcW tcMv 움직이는 곳의 색차 일치 검사, ncT ncW 공간 NLM 의 색차 검사 (tcW = 0, ncW = 0: 끔)
 //          fine(0/1) 세밀한 모션(고화질 움직임, 기본 켬): dvBands dvAmt(먼저 줄이는 노이즈) dvIter dvLam dvLs dvZero(벡터 찾기) dvT dvF(섞는 비율)
 //          tFrameW(0..2) 프레임별 노이즈 수준 가중의 지수 (1 = 역분산, 0 = 끔)
@@ -94,6 +95,7 @@ inline void params_from_settings(const KV& kv, Params& P) {
   P.fineMotion = kv_d(kv, "fine", 1) > 0.5 ? 1 : 0; P.dvIter = std::max(0, std::min(8, (int)kv_d(kv, "dvIter", 4))); P.dvBands = std::max(1, std::min(kBands, (int)kv_d(kv, "dvBands", 3)));
   P.dvT = std::max(0.01f, (float)kv_d(kv, "dvT", 6.0)); P.dvF = (float)kv_d(kv, "dvF", 0.1); P.dvAmt = (float)kv_d(kv, "dvAmt", 0.9);
   P.dvLam = (float)kv_d(kv, "dvLam", 1.0); P.dvLs = std::max(1e-3f, (float)kv_d(kv, "dvLs", 3.0)); P.dvZero = (float)kv_d(kv, "dvZero", 0.02);
+  P.mmOfs = (float)kv_d(kv, "mmOfs", kv_d(kv, "hasProfile", 0) > 0.5 && kv_d(kv, "locked", 0) > 0.5 ? 3.5 : 1.8); P.mmW = (float)kv_d(kv, "mmW", 0.5); P.mmTol = (float)kv_d(kv, "mmTol", 0.75); P.mmCap = (float)kv_d(kv, "mmCap", 8.0);
   // 색 번짐: 패치 거리는 대부분 루마라서, 밝기는 맞고 색만 어긋난 표본도 그대로 섞여 움직이는 색 경계가 번졌다. 색차는 따로 검사한다 (시간 필터는 움직이는 곳에서만)
   P.tcD0 = (float)kv_d(kv, "tcD0", 8.0); P.tcW = (float)kv_d(kv, "tcW", 3.0); P.tcMv = (float)kv_d(kv, "tcMv", 0.25);
   P.ncT = (float)kv_d(kv, "ncT", 2.0); P.ncW = (float)kv_d(kv, "ncW", 0.5);

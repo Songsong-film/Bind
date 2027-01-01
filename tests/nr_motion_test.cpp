@@ -51,7 +51,7 @@ int main() {
   if (!analyze_cpu(ref(flat), 0, sg, cv, err, nullptr, nullptr, &nb, 1, &info)) { std::printf("analyze failed: %s\n", err.c_str()); return 1; }
   KV kv; kv["temporal"] = std::to_string(K); kv["lumaNR"] = "46"; kv["chromaNR"] = "80"; kv["hasProfile"] = "1"; kv["profTemporal"] = "1";
   kv["sigma"] = floats_to_str(&sg[0][0], 15); kv["curve"] = floats_to_str(cv, 8); kv["curveC"] = floats_to_str(info.curveC, 8);
-  KV off = kv; off["subpel"] = "0"; off["light"] = "0"; off["lightC"] = "0";
+  KV off = kv; off["subpel"] = "0"; off["light"] = "0"; off["lightC"] = "0"; off["mmW"] = "0";
   // vx, vy: 프레임당 이동(화소), dl: 센터 뒤 프레임마다 밝아지는 양의 최대값(가로로 완만하게 변함). 앞뒤 대칭이면 평균에서 저절로 상쇄되므로 한쪽만 바꾼다
   auto run = [&](float vx, float vy, float dl, float amp, unsigned seed, double r[4]) {
     std::vector<Img> fr; for (int t = -K; t <= K; ++t) { fr.push_back(make([&](int x, int y) { return BASE + amp * tex.at(x - vx * t, y - vy * t) + dl * std::max(0, t) * std::sin(3.14159265f * x / W); })); noise(fr.back(), seed + t + K, flatSd); }
@@ -71,9 +71,15 @@ int main() {
   check(r[0] > r[1] + 3.0, "a smooth light change is compensated");
   {
     std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { const Texture tx(50 + t, 16.f, 24.f); Img f = make([&](int x, int y) { return BASE + 0.7f * SD * tx.at((float)x, (float)y); }); if (t == 0) clean = f; noise(f, 400 + t + K, flatSd); fr.push_back(f); }
-    KV nw = kv; nw["twW"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nw, o2)) return 1;
+    KV nw = kv; nw["twW"] = nw["mmW"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nw, o2)) return 1;
     std::printf("untrackable motion: keep %.3f (off %.3f), gain %.2f dB (off %.2f)\n", keep(o1, clean), keep(o2, clean), 10 * std::log10(SD * SD / mse(o1, clean)), 10 * std::log10(SD * SD / mse(o2, clean)));
     check(keep(o1, clean) > keep(o2, clean) + 0.15 && mse(o1, clean) < mse(o2, clean), "faint patterns that do not line up are not averaged away");
+  }
+  {   // 노이즈보다 약한 무늬(옷의 로고)가 움직임 탐색 범위보다 빠르게(프레임당 60 화소) 움직인다
+    const Texture tx(60, 14.f, 21.f); std::vector<Img> fr; Img clean; for (int t = -K; t <= K; ++t) { Img f = make([&](int x, int y) { return BASE + 0.15f * SD * tx.at(x - 60.f * t, y - 20.f * t); }); if (t == 0) clean = f; noise(f, 600 + t + K, flatSd); fr.push_back(f); }
+    KV nm = kv; nm["mmW"] = "0"; Img o1, o2; if (!render(fr, kv, o1) || !render(fr, nm, o2)) return 1;
+    std::printf("faint pattern faster than the search: keep %.3f (off %.3f), gain %.2f dB (off %.2f)\n", keep(o1, clean), keep(o2, clean), 10 * std::log10(SD * SD / mse(o1, clean)), 10 * std::log10(SD * SD / mse(o2, clean)));
+    check(keep(o1, clean) > keep(o2, clean) + 0.15 && mse(o1, clean) < mse(o2, clean), "a faint pattern that moves too fast to be followed is not averaged away");
   }
   for (int whole = 0; whole < 2; ++whole) {   // 화면 가운데(약 1/8)에서만 뚜렷한 질감이 (3, 1) 화소씩 움직이고, 밝기(R+G+B)가 같은 두 색의 굵은 무늬가 프레임마다 다른 모양으로 바뀐다
     auto col = [&](std::vector<float>& f, const Texture& tx) { for (int y = H / 2 - 80; y < H / 2 + 80; ++y) for (int x = W / 2 - 80; x < W / 2 + 80; ++x) { const float d = tx.at((float)x, (float)y) > 0.f ? 0.06f : -0.06f; float* q = &f[((size_t)y * W + x) * 4]; q[0] += d; q[2] -= d; } };
