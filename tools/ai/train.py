@@ -5,7 +5,7 @@
 유지율의 이동 평균을 재고, 목표(--keepe, --keept, --tf)보다 낮은 동안만 그 항의 세기를 올린다(라그랑주 승수, 상한 keepw/keepf). 배치마다 relu 로 벌점을 주던 이전 방식은
 배치 잡음이 한쪽으로만 밀어 목표를 넘겼고, 그만큼 노이즈를 덜 지웠다. 움직이는 물체 표본(o*)에는 적용하지 않는다(물체 질감이 정답보다 날카로워짐).
 순전파는 channels_last 로, AMX 가 있는 CPU 에서는 bf16 자동 변환까지 써서 돈다(약 7배 빠르다). AMX 가 없으면 float32 로 돈다.
-배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 은 2장 표본, 21~23 은 DJI, 24~28 은 처음 보는 카메라, 29~31 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
+배포 가중치(src/nr_ai_weights.h) 를 만든 순서 (4코어 CPU). 1~11 은 특징 14개까지, 12~15 는 특징 20개(앞뒤 4장 표본만), 16~20 은 2장 표본, 21~23 은 DJI, 24~28 은 처음 보는 카메라, 29~31 은 밝은 낮 영상, 32~41 이 지금 것이다. F = 기본 --train 목록, Y = y12,y24,y30,y40,y70,y98 (SONY), X = x22,x88,x110 (ALEXA 35), M = m12,m28,m42,m70,m98 (ALEXA MINI), R = r12,r24,r58,r78 (RED DRAGON, gen_handheld.py --track 3,9,128,0.5).
 공통: --prof PROFILE --val m56,y56,x70,s76. --cams 의 순서는 카메라 글자의 이름순(f, m, r, x, y)이다. 1~7 은 특징 10개, 네 카메라(PR #31), 8 부터는 시간 필터 결과를 더한 특징 14개, 다섯 카메라다.
   1) Kaiming 초기화에서 4000회 (F,Y,X), 이어서 약 9000회 (F,Y,X,M), --keepw 20 --keepf 40 --keept 0.8 --keepe 0.97                      # 이 스크립트의 이전 판 (배치마다 relu 벌점)
   2) 1 에서 --it 10000 --keepw 20 --keepf 20 --keept 0.8 --keepe 0.98 --out p1.pt
@@ -45,10 +45,23 @@
   26) --init (f x 0.75 + d x 0.25) --it 14000 --lr 4e-4 --lfc uhm --cams 0.09,0.1,0.15,0.1,0.05,0.34,0.08,0.09 --te d:0.96,f:0.98,y:0.93,x:0.98,h:0.98,u:0.99,r:0,m:0.99 --tf d:0.65,f:0.75,m:0.65,x:0.8,y:0.1,h:0.5,u:0.75,r:0 --teach d.pt:0.85:1:frxy --out g.pt   # 12000, 13000, 14000회의 평균을 다음에 썼다. m:0.65 가 높아 ALEXA MINI 쿠션에 노이즈를 되살렸다
   27) --init (26 의 평균) --it 4000 --lr 2.5e-4 --lfc uh --cams 0.09,0.1,0.15,0.12,0.05,0.33,0.07,0.09 --te d:0.96,f:0.98,y:0.85,x:0.98,h:0.98,u:0.99,r:0,m:0.98 --tf d:0.65,f:0.68,m:0.5,x:0.8,y:0.1,h:0.5,u:0.75,r:0 --teach d.pt:0.85:1:fmrxy --out i.pt
   28) export_weights.py (27 의 2000, 3000, 4000회 평균) src/nr_ai_weights.h --scale 0.85
-지금 배포 가중치 (밝은 DJI 낮 영상). j.pt = 28 에서 내보낸 평균. 낮 영상을 1/2 로 줄인 프레임을 gen_camera.py 의 장면으로 써서 K = k6000..k6079 (DJI 를 흉내 낸 카메라), U2 = u2000..u2059 (낮 영상), u2100..u2209 (정리된 ALEXA 35, MINI, SONY, RED 영상)를 만들었다. 24~28 의 공통 설정, 표본에 K, U2 를 더한다
+29~31 (밝은 DJI 낮 영상). j.pt = 28 에서 내보낸 평균. 낮 영상을 1/2 로 줄인 프레임을 gen_camera.py 의 장면으로 써서 K = k6000..k6079 (DJI 를 흉내 낸 카메라), U2 = u2000..u2059 (낮 영상), u2100..u2209 (정리된 ALEXA 35, MINI, SONY, RED 영상)를 만들었다. 24~28 의 공통 설정, 표본에 K, U2 를 더한다
   29) --init j.pt --it 12000 --lr 3e-4 --lfc uhk --cams 0.09,0.09,0.13,0.14,0.11,0.05,0.24,0.07,0.08 --te d:0.96,f:0.98,k:0.98,y:0.85,x:0.98,h:0.98,u:0.99,r:0,m:0.98 --tf d:0.65,f:0.68,k:0.75,m:0.5,x:0.8,y:0.1,h:0.5,u:0.75,r:0 --teach j.pt:0.85:1:dfmrxy --out l.pt   # 10000, 11000, 12000회의 평균 l 을 다음에 썼다. 노이즈가 아주 큰 장면에서 노이즈를 되살렸다
   30) 노이즈가 큰 표본 N = n0..n76 을 더해 --init (l x 0.6 + j x 0.4) --it 8000 --lr 3e-4 --lfc uhkn --cams 0.09,0.09,0.13,0.10,0.10,0.11,0.05,0.20,0.06,0.07 --te (29 와 같고 n:0.95) --tf d:0.65,f:0.68,k:0.72,m:0.5,x:0.75,y:0.1,h:0.5,u:0.72,r:0,n:0.3 --teach j.pt:0.85:1:dfmrxy --out o.pt
   31) export_weights.py (30 의 6000, 7000, 8000회 평균) src/nr_ai_weights.h --scale 0.85
+32~41 (공개 자료). 지금 배포 가중치. F1a.pt = 31 에서 내보낸 평균. J = 공개 4K 영상으로 만든 j* (gen_handheld.py): Sony F65 1곳(Tears of Steel 촬영 원본, Blender Foundation, CC BY 3.0), Sony F55 6곳(Sparks), 얼굴, 식탁, 어두운 무대, 하늘, 차량, 조형물 6곳(Chimera, 이상 Netflix Open Content, CC BY 4.0). 선형이나 PQ 를 S-Log3 4:2:2 10비트로 바꿔 썼다
+U = u0..u299 (사진), u3000..u3149 (F65 15개 장면을 1/2 로 줄인 것), u2000..u2039, u2100..u2155, N = n0..n59, K = k6000..k6059. U 와 N 의 센서 노이즈는 raw_noise.py 로 뽑은 실제 RAW 노이즈(Sony A7C, Canon 6D, 7D, D60). M, Y, X 는 프레임 둘씩, D 는 다섯, R 은 둘(34 부터 넷)로 줄였다
+24~28 의 공통 설정 + --te d:0.96,f:0.98,h:0.98,j:0.98,k:0.98,m:0.98,n:0.95,r:0,u:0.99,x:0.98,y:0.85 --tf d:0.65,f:0.68,h:0.5,j:0.6,k:0.72,m:0.5,n:0.3,r:0,u:0.72,x:0.75,y:0.1
+  32) J 를 빼고 --init F1a.pt --it 2500 --lr 3e-4 --lfc uhkn --teach F1a.pt:0.85:1:dfmrxy --cams (33 에서 j 를 뺀 것) --out p0.pt
+  33) J(F65, F55) 를 더해 --init p0.pt --it 9000 --lr 3e-4 --lfc uhkn --teach F1a.pt:0.85:1:dfmrxy --cams 0.07,0.07,0.13,0.10,0.08,0.08,0.11,0.04,0.22,0.05,0.05 --out p1.pt   # 6000회에서 멈춤. 어두운 무대와 초록 배경지에서 노이즈를 되살리고 RED DRAGON 이 0.4 dB 나빠졌다
+  34) J 에 Chimera 를 더해 --init p1.pt --it 8000 --lr 2.5e-4 --lfc uhknj --teach F1a.pt:0.85:2:dfmrxy --cams 0.09,0.10,0.11,0.11,0.07,0.08,0.09,0.09,0.16,0.05,0.05 --out p2.pt   # 4000회에서 멈춤. 초록 배경지는 그대로였다
+  35) 진한 색 배경지 u4000..u4043, n4000..n4023 (두 번씩), k4000..k4007 (gen_backdrop.py) 을 더해 --init p2.pt --it 8000 (나머지는 34 와 같음) --out p3.pt
+  36) uw0..uw59 (gen_camera.py 의 uw, 밝은 곳의 노이즈를 적게 잰 프로파일. 두 번씩) 을 더해 --init (35 의 6000, 7000, 8000회 평균) --it 4000 --lr 2e-4 (나머지는 34 와 같음) --out p4.pt   # 35 는 분석값보다 노이즈가 큰 밝은 옷에서 노이즈를 남겼다
+  37) v = ((35 의 평균) + (36 의 2000, 3000, 4000회 평균)) / 2   # 36 만 쓰면 초록 배경지와 SONY 가 0.1~0.2 dB 나쁘다. 이 판은 빠르게 움직이는 옷의 흐린 로고를 이전 AI 보다 더 지웠고(4 화소 무늬 유지율 0.63 -> 0.53), 2장에서 초록 배경지에 가로줄 조각을 남겼다
+  38) --init ((v + F1a) / 2) --it 4000 --lr 2.5e-4 --keepf 40 --te (34 와 같고 j:0.99,k:0.99) --tf (34 와 같고 j:0.88,k:0.82,u:0.80) --out q1.pt   # 1200회에서 멈추고 1000회를 썼다. 목표만 올리면 가로줄은 없어지지만 로고는 돌아오지 않는다
+  39) kf0..kf63 (gen_camera.py 의 kf, 빠르게 지나가는 옷의 흐린 글자와 주름. 두 번씩) 을 더하고 U 는 짝수 번호, K 는 5 의 배수만 남겨 --init (38 의 1000회) --it 4000 --lr 3e-4 --keepf 40 --cams 0.08,0.09,0.10,0.10,0.16,0.07,0.08,0.07,0.15,0.05,0.05 --te (38 과 같음) --tf (34 와 같고 j:0.75,k:0.92,u:0.76) --out q2.pt   # 로고는 돌아왔지만 RED 와 초록 배경지에 노이즈가 더 남았다
+  40) kf 는 한 번씩, 배경지 표본은 한 번 더 넣어 --init ((39 의 2000, 3000, 4000회 평균 + v) / 2) --it 3000 --lr 2e-4 --keepf 20 --tf (34 와 같고 j:0.65,k:0.82,u:0.70) (나머지는 39 와 같음) --out q3.pt
+  41) ((40 의 1000, 2000, 3000회 평균) + F1a) / 2 -> export_weights.py src/nr_ai_weights.h --scale 0.85
 함정: RED DRAGON 에 유지율 목표를 주면(9) 얼굴이 과하게 선명해졌다(정답이 약간 흐리고 쓸 수 있는 패치가 적다). 10 에서는 목표를 끄고(r:0) 비율도 줄였다.
 함정: ALEXA MINI 의 약한 질감 목표를 높이면(0.65 이상) 평평한 면에 고주파 노이즈를 되살렸다. 삼각대 정답에 남은 고정 패턴 노이즈 탓으로 추정한다."""
 import sys, os, time, copy, queue, threading, argparse, numpy as np, torch
@@ -61,7 +74,7 @@ ap.add_argument('--teach', default='', help='기준 모델:배율:세기:카메�
 ap.add_argument('--train', default='s70,s84,s98,s104,z66,z100,pa66,pa80,pa100,pb64,pb94,pc72,pd86,o1,o2,o3,o4,o5,o6'); ap.add_argument('--val', default='s76,s90,pb76,ov76,ov90')
 a = ap.parse_args(); torch.manual_seed(0)
 prof = read_prof(a.prof)
-def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrhdukn' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON, d* = DJI Inspire 3 (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), u* = 카메라 과정을 흉내 낸 표본, k* = DJI 를 흉내 낸 낮 표본, n* = 노이즈가 아주 큰 표본 (모두 gen_camera.py), 나머지 = DSCF3615
+def cam(n): return n.rstrip('0123456789')[:1] if n[0] in 'yxmrhduknj' else 'f'   # 카메라 묶음: y* = SONY, x* = ALEXA 35, m* = ALEXA MINI, r* = RED DRAGON, d* = DJI Inspire 3, j* = 공개 4K 영상 (Sony F65, F55, Chimera) (모두 gen_handheld.py), h* = 정답 있는 움직임 표본 (gen_motion.py), u* = 카메라 과정을 흉내 낸 표본, k* = DJI 를 흉내 낸 낮 표본, n* = 노이즈가 아주 큰 표본 (모두 gen_camera.py), 나머지 = DSCF3615
 def load(n):
     # x, o, t, nb, gt 는 float16 그대로 두고 특징은 패치마다 계산한다 (4K 표본 하나에 약 150 MB). prof/valid/hold 는 표본에 들어 있으면 그것을 쓴다
     src = os.path.join(a.ds, '%s.npz' % n); z = np.load(src); d = dict(n=float(z['n']))
